@@ -73,4 +73,5 @@ until you put your own folders there.
 
 ## License
 
-[MIT](LICENSE). There is no warranty.
+[MIT](LICENSE). There is no warranty. Each release lists the licenses of the packages it contains in
+`THIRD_PARTY_NOTICES.txt`.
