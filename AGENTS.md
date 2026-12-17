@@ -41,6 +41,8 @@ People run these tools on computers they need. A mistake can stop the wrong prog
 - Stop only processes the test started, and write only in `t.TempDir()`.
 - Registry tests use only `HKCU\Software\pathmedic-test-*`. Never write the real PATH on someone's computer.
 - Do not run commands that wait for typed input.
+- `go test -tags e2e ./e2e` drives the built tools in a pseudo console. The tests that stop programs or write the
+  real PATH, and all of `scripts/e2e.ps1`, run only on a GitHub-hosted machine. **Never get round that check.**
 
 ## Commits
 
