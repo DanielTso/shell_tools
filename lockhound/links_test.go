@@ -396,8 +396,8 @@ func TestLiveSymlinkToTheNetworkIsRefusedWithoutTouchingIt(t *testing.T) {
 	if _, err := ResolveTarget(link); !errors.Is(err, errNetwork) {
 		t.Fatalf("got %v", err)
 	}
-	if got := newWinSource().Canonical(link); got != link {
-		t.Errorf("Canonical %q", got)
+	if got := newWinSource().Canonical(link); got != networkFolder {
+		t.Errorf("Canonical %q, want %q", got, networkFolder)
 	}
 	if time.Since(start) > 2*time.Second {
 		t.Errorf("took %v: was the network touched?", time.Since(start))
