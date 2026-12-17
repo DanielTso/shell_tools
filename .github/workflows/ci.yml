@@ -1,0 +1,35 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          $files = gofmt -l .
+          if ($files) { $files; throw 'gofmt: the files above need formatting' }
+      - run: go vet ./...
+      - run: go test ./...
+      - name: Build
+        run: ./scripts/build.ps1 -Version 0.0.0-ci -Out dist
+      - name: Use the built tools on a dummy project
+        run: ./scripts/e2e.ps1 -Bin dist

@@ -1,0 +1,522 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/DanielTso/shell_tools/internal/locks"
+	"github.com/DanielTso/shell_tools/internal/ui"
+)
+
+// Numbers measured on this machine (see the plan): batches of 100 are as fast as
+// bigger ones and give results five times sooner; splitting a batch with a hit
+// into 8 parts took about half the time of halving it; more than 8 workers were
+// no faster, and installers share the 64 Restart Manager sessions.
+const (
+	maxFiles       = 50000
+	batchSize      = 100
+	splitInto      = 8
+	scanWorkers    = 8
+	recheckWorkers = 4
+)
+
+// unavailableWait is how long to wait before asking again when Windows cannot
+// answer. A variable so that tests can shorten it.
+var unavailableWait = 200 * time.Millisecond
+
+const unavailableRetries = 3
+
+// maxSessions is how many Restart Manager sessions this program may have open at
+// once: its scan workers and its recheck workers. Windows allows 64 for the
+// whole machine and installers need some. A lookup that hangs keeps its session
+// and cannot be cancelled, so the limit is on the lookups themselves.
+const maxSessions = scanWorkers + recheckWorkers
+
+type sessionSlots struct{}
+
+// withSessionLimit makes lookups under ctx share n sessions.
+func withSessionLimit(ctx context.Context, n int) context.Context {
+	return context.WithValue(ctx, sessionSlots{}, make(chan struct{}, n))
+}
+
+// errOnlineChanged says a file turned online-only while a lookup waited to be
+// retried. The caller leaves it out and asks again.
+var errOnlineChanged = errors.New("a file became online-only")
+
+// Counts is what a scan has seen so far.
+type Counts struct {
+	Total      int   // files that will be checked
+	Checked    int   // files checked, including those that could not be read
+	OnlineOnly int   // files and folders skipped because checking could download them
+	Unreadable int   // files and folders that could not be read
+	Verified   int   // files that were asked about and answered, held or not
+	FirstErr   error // why the first file or folder could not be read
+	Capped     bool
+}
+
+// notChecked says when nothing could be checked at all: something could not be
+// read and not one file was answered. Then "nothing found" would be a claim
+// that was never tested. msg is a sentence for the screen, and reason is the
+// error alone. Both are empty when something was checked, or nothing needed to be.
+func notChecked(t Target, c Counts) (msg, reason string) {
+	if c.Unreadable == 0 || c.Verified > 0 {
+		return "", ""
+	}
+	reason = "the reason is unknown"
+	if c.FirstErr != nil {
+		reason = c.FirstErr.Error()
+	}
+	if t.Folder {
+		return "No file in this folder could be checked: " + ui.Clean(reason), reason
+	}
+	return "This file could not be checked: " + ui.Clean(reason), reason
+}
+
+// Event is one step of a scan. Counts are the totals so far, and Found holds
+// only what is new in this step.
+type Event struct {
+	Counts
+	Found []Finding
+	Done  bool
+	Err   error
+}
+
+// List names the files below root, level by level so that shallow files come
+// first. It skips links, so a loop of junctions ends. It skips online-only files
+// and folders and counts them, and counts folders it cannot read. Every file
+// seen counts towards limit, online-only ones too; at the limit it stops and
+// sets Capped. It returns an error only when root itself cannot be read.
+func List(ctx context.Context, src Source, root string, limit int) (files []string, c Counts, err error) {
+	level := []string{root}
+	seen := 0
+	for first := true; len(level) > 0; first = false {
+		var next []string
+		for _, dir := range level {
+			if err := ctx.Err(); err != nil {
+				c.Total = len(files)
+				return files, c, err
+			}
+			entries, rerr := src.ReadDir(dir)
+			if rerr != nil {
+				if first {
+					return nil, c, rerr
+				}
+				c.Unreadable++
+				if c.FirstErr == nil {
+					c.FirstErr = rerr
+				}
+				continue
+			}
+			for _, e := range entries {
+				if e.Link {
+					continue
+				}
+				p := filepath.Join(dir, e.Name)
+				if e.Dir {
+					if e.OnlineOnly {
+						c.OnlineOnly++
+					} else {
+						next = append(next, p)
+					}
+					continue
+				}
+				if seen >= limit {
+					c.Capped = true
+					c.Total = len(files)
+					return files, c, nil
+				}
+				seen++
+				if e.OnlineOnly {
+					c.OnlineOnly++
+					continue
+				}
+				files = append(files, p)
+			}
+		}
+		level = next
+	}
+	c.Total = len(files)
+	return files, c, nil
+}
+
+// askHolders asks Restart Manager about files. When Windows cannot answer at
+// all, splitting the group would not help, so it waits and asks again, three
+// times, and then gives up with the error.
+func askHolders(ctx context.Context, src Source, files []string) ([]locks.Holder, error) {
+	for try := 0; ; try++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if try > 0 {
+			// Time has passed. A file may have gone online-only meanwhile, and asking
+			// about it would open it.
+			for _, f := range files {
+				if src.OnlineOnly(f) {
+					return nil, errOnlineChanged
+				}
+			}
+		}
+		hs, err := holdersLimited(ctx, src, files)
+		if errors.Is(err, errSessionWait) {
+			return nil, ctx.Err()
+		}
+		if !errors.Is(err, locks.ErrUnavailable) || try == unavailableRetries {
+			return hs, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(unavailableWait):
+		}
+	}
+}
+
+var errSessionWait = errors.New("waiting for a session ended")
+
+// holdersLimited is src.Holders, but waits for one of the session slots in ctx
+// first. A call that never returns keeps its slot, and so cannot be added to
+// without end.
+func holdersLimited(ctx context.Context, src Source, files []string) ([]locks.Holder, error) {
+	slots, _ := ctx.Value(sessionSlots{}).(chan struct{})
+	if slots == nil {
+		return src.Holders(files)
+	}
+	select {
+	case slots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, errSessionWait
+	}
+	defer func() { <-slots }()
+	return src.Holders(files)
+}
+
+// Search finds who holds which of files, which should be one batch. Just before
+// each question it asks again whether each file is online-only, and leaves
+// those out, because asking about a file opens it. A group with a hit, or with
+// an error such as one denied file, is split into 8 parts and each part asked
+// again, until single files are named. A single file that gives an error counts
+// as unreadable. An error means Windows could not answer, or ctx ended.
+func Search(ctx context.Context, src Source, files []string) (held map[string][]locks.Holder, c Counts, err error) {
+	held = map[string][]locks.Holder{}
+	err = search(ctx, src, files, held, &c)
+	return held, c, err
+}
+
+func search(ctx context.Context, src Source, files []string, held map[string][]locks.Holder, c *Counts) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	keep := make([]string, 0, len(files))
+	for _, f := range files {
+		if src.OnlineOnly(f) {
+			c.OnlineOnly++
+			continue
+		}
+		keep = append(keep, f)
+	}
+	if len(keep) == 0 {
+		return nil
+	}
+	hs, err := askHolders(ctx, src, keep)
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
+	}
+	if errors.Is(err, errOnlineChanged) {
+		return search(ctx, src, keep, held, c) // it filters again, and counts the file that went
+	}
+	if errors.Is(err, locks.ErrUnavailable) {
+		return err
+	}
+	if err == nil && len(hs) == 0 {
+		c.Checked += len(keep)
+		c.Verified += len(keep)
+		return nil
+	}
+	if len(keep) == 1 {
+		c.Checked++
+		if err != nil {
+			c.Unreadable++
+			if c.FirstErr == nil {
+				c.FirstErr = err
+			}
+		} else {
+			c.Verified++
+			held[keep[0]] = hs
+		}
+		return nil
+	}
+	size := (len(keep) + splitInto - 1) / splitInto
+	for i := 0; i < len(keep); i += size {
+		if err := search(ctx, src, keep[i:min(i+size, len(keep))], held, c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// resolveHeld names the processes behind a Search result, from one snapshot.
+func resolveHeld(src Source, held map[string][]locks.Holder, env Env) ([]Finding, error) {
+	if len(held) == 0 {
+		return nil, nil
+	}
+	ps, err := src.Processes()
+	if err != nil {
+		return nil, fmt.Errorf("read processes: %w", err)
+	}
+	return resolveWith(held, ps, env), nil
+}
+
+func resolveWith(held map[string][]locks.Holder, ps Processes, env Env) []Finding {
+	files := make([]string, 0, len(held))
+	for f := range held {
+		files = append(files, f)
+	}
+	sort.Strings(files)
+	var out []Finding
+	for _, file := range files {
+		for _, h := range held[file] {
+			if f, ok := Resolve(h, file, ps, env); ok {
+				out = append(out, f)
+			}
+		}
+	}
+	return out
+}
+
+// Scan checks a file, or every file in a folder, and reports as batches finish.
+// emit is never called twice at the same time, and not at all once ctx has
+// ended; the last event it gets has Done set. Working folders are not part of a
+// scan: DoRecheck reads those.
+func Scan(ctx context.Context, src Source, t Target, env Env, emit func(Event)) {
+	outer := ctx
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var mu sync.Mutex // guards emit, c and fatal
+	send := func(e Event) {
+		if outer.Err() == nil {
+			emit(e)
+		}
+	}
+
+	var files []string
+	var c Counts
+	switch {
+	case t.OnlineOnly: // never opened, and a folder is not listed either
+		send(Event{Counts: Counts{OnlineOnly: 1}, Done: true})
+		return
+	case t.Folder:
+		var err error
+		files, c, err = List(ctx, src, t.Path, maxFiles)
+		if err != nil {
+			send(Event{Counts: c, Done: true, Err: err})
+			return
+		}
+	default:
+		files, c = []string{t.Path}, Counts{Total: 1}
+	}
+	send(Event{Counts: c})
+
+	var batches [][]string
+	for i := 0; i < len(files); i += batchSize {
+		batches = append(batches, files[i:min(i+batchSize, len(files))])
+	}
+	jobs := make(chan []string, len(batches))
+	for _, b := range batches {
+		jobs <- b
+	}
+	close(jobs)
+
+	var fatal error
+	var wg sync.WaitGroup
+	for w := 0; w < min(scanWorkers, len(batches)); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for batch := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				held, bc, err := Search(ctx, src, batch)
+				found, perr := resolveHeld(src, held, env)
+				if err == nil {
+					err = perr
+				}
+				mu.Lock()
+				c.Checked += bc.Checked
+				c.OnlineOnly += bc.OnlineOnly
+				c.Unreadable += bc.Unreadable
+				c.Verified += bc.Verified
+				if c.FirstErr == nil {
+					c.FirstErr = bc.FirstErr
+				}
+				if err != nil && ctx.Err() == nil && fatal == nil {
+					fatal = err
+					cancel() // Windows cannot answer: the other workers would only fail the same way
+				}
+				send(Event{Counts: c, Found: found})
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	mu.Lock()
+	send(Event{Counts: c, Done: true, Err: fatal})
+	mu.Unlock()
+}
+
+// Recheck is the answer to "is it still true?".
+type Recheck struct {
+	Old     []Finding // the findings this recheck replaces
+	Now     []Finding // what is true instead
+	Skipped int       // processes whose working folder could not be read
+	Gone    bool      // the target no longer exists
+}
+
+type answer struct {
+	holders []locks.Holder
+	err     error
+}
+
+// DoRecheck asks again about every file in known, each on its own and four at a
+// time because most are still held, and reads every working folder again so new
+// ones appear too. For a file target it always asks about that file. A file that
+// now gives an error keeps its old findings while their process still runs: a
+// file being deleted gives "access denied" while somebody holds it. If Windows
+// cannot answer, it returns an error and the caller keeps what it has.
+func DoRecheck(ctx context.Context, src Source, t Target, env Env, known []Finding) (Recheck, error) {
+	r := Recheck{Old: append([]Finding(nil), known...)}
+	if !src.Exists(t.Path) {
+		r.Gone = true
+		return r, nil
+	}
+
+	var files []string
+	if !t.Folder {
+		if !t.OnlineOnly {
+			files = []string{t.Path}
+		}
+	} else {
+		seen := map[string]bool{}
+		for _, f := range known {
+			if k := strings.ToLower(f.Path); f.How == FileOpen && !seen[k] {
+				seen[k] = true
+				files = append(files, f.Path)
+			}
+		}
+	}
+
+	answers := make([]answer, len(files))
+	idx := make(chan int, len(files))
+	for i := range files {
+		idx <- i
+	}
+	close(idx)
+	var wg sync.WaitGroup
+	for w := 0; w < min(recheckWorkers, len(files)); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range idx {
+				if ctx.Err() != nil {
+					return
+				}
+				if src.OnlineOnly(files[i]) {
+					answers[i].err = errors.New("online-only") // never asked
+					continue
+				}
+				answers[i].holders, answers[i].err = askHolders(ctx, src, []string{files[i]})
+			}
+		}()
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return r, err
+	}
+	for _, a := range answers {
+		if errors.Is(a.err, locks.ErrUnavailable) {
+			return r, a.err
+		}
+	}
+
+	ps, err := src.Processes()
+	if err != nil {
+		return r, fmt.Errorf("read processes: %w", err)
+	}
+	for i, file := range files {
+		a := answers[i]
+		if a.err == nil {
+			for _, h := range a.holders {
+				if f, ok := Resolve(h, file, ps, env); ok {
+					r.Now = Add(r.Now, []Finding{f})
+				}
+			}
+			continue
+		}
+		for _, k := range known {
+			if k.How != FileOpen || !strings.EqualFold(k.Path, file) {
+				continue
+			}
+			// The process has to still be there, and be the same one. One that
+			// cannot be read has no start time to compare, so it stays.
+			if cur, ok := ps.Lookup(k.Proc.PID); ok && (cur.Started.IsZero() || cur.Started.Equal(k.Proc.Started)) {
+				r.Now = Add(r.Now, []Finding{k})
+			}
+		}
+	}
+	wf, skipped := Folders(src, t, ps, env)
+	r.Now = Add(r.Now, wf)
+	r.Skipped = skipped
+	return r, nil
+}
+
+type findKey struct {
+	pid     uint32
+	started int64
+	how     How
+	path    string
+}
+
+func keyOf(f Finding) findKey {
+	return findKey{f.Proc.PID, f.Proc.Started.UnixNano(), f.How, strings.ToLower(f.Path)}
+}
+
+// Apply puts a recheck's answer into all. It removes what the recheck was
+// given, so that a finding added since by a scan is not lost, and adds what is
+// true now.
+func Apply(all []Finding, r Recheck) []Finding {
+	old := make(map[findKey]bool, len(r.Old))
+	for _, f := range r.Old {
+		old[keyOf(f)] = true
+	}
+	out := make([]Finding, 0, len(all))
+	for _, f := range all {
+		if !old[keyOf(f)] {
+			out = append(out, f)
+		}
+	}
+	return Add(out, r.Now)
+}
+
+// Add appends the findings of more that are not in all yet. Two findings are
+// the same when PID, start time, way of holding and path (ignoring case) are.
+func Add(all, more []Finding) []Finding {
+	have := make(map[findKey]bool, len(all)+len(more))
+	for _, f := range all {
+		have[keyOf(f)] = true
+	}
+	out := append([]Finding(nil), all...)
+	for _, f := range more {
+		if k := keyOf(f); !have[k] {
+			have[k] = true
+			out = append(out, f)
+		}
+	}
+	return out
+}

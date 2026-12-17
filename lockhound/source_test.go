@@ -1,0 +1,640 @@
+package main
+
+import (
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/windows"
+
+	"github.com/DanielTso/shell_tools/internal/locks"
+)
+
+// spySource is the real machine that remembers which files it was asked about.
+type spySource struct {
+	*winSource
+	mu    sync.Mutex
+	asked []string
+}
+
+func (s *spySource) Holders(files []string) ([]locks.Holder, error) {
+	s.mu.Lock()
+	s.asked = append(s.asked, files...)
+	s.mu.Unlock()
+	return s.winSource.Holders(files)
+}
+
+func (s *spySource) wasAsked(path string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, a := range s.asked {
+		if strings.EqualFold(a, path) {
+			return true
+		}
+	}
+	return false
+}
+
+func names(es []Entry) map[string]Entry {
+	out := map[string]Entry{}
+	for _, e := range es {
+		out[e.Name] = e
+	}
+	return out
+}
+
+func TestLiveReadDirSeesJunctionAsLink(t *testing.T) {
+	root := tempRoot(t)
+	writeFile(t, filepath.Join(root, "real", "a.txt"))
+	writeFile(t, filepath.Join(root, "plain.txt"))
+	mkJunction(t, filepath.Join(root, "link"), filepath.Join(root, "real"))
+	es, err := newWinSource().ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := names(es)
+	if len(es) != 3 {
+		t.Fatalf("entries %+v", es)
+	}
+	if e := got["link"]; !e.Link || !e.Dir || e.OnlineOnly {
+		t.Errorf("junction %+v", e)
+	}
+	if e := got["real"]; e.Link || !e.Dir {
+		t.Errorf("folder %+v", e)
+	}
+	if e := got["plain.txt"]; e.Link || e.Dir || e.OnlineOnly {
+		t.Errorf("file %+v", e)
+	}
+	if _, err := newWinSource().ReadDir(filepath.Join(root, "missing")); err == nil {
+		t.Error("a missing folder was listed")
+	}
+	if es, err := newWinSource().ReadDir(filepath.Join(root, "real")); err != nil || len(es) != 1 {
+		t.Errorf("real: %v %v", es, err)
+	}
+}
+
+func TestLiveScanWithJunctionLoopFinishes(t *testing.T) {
+	root := tempRoot(t)
+	writeFile(t, filepath.Join(root, "b.txt"))
+	writeFile(t, filepath.Join(root, "sub", "a.txt"))
+	mkJunction(t, filepath.Join(root, "sub", "loop"), root) // a link back to the top
+	evs := runScanWith(t, ctxBG, newWinSource(), Target{Path: root, Folder: true}, liveEnv())
+	last := evs[len(evs)-1]
+	if !last.Done || last.Err != nil || last.Total != 2 || last.Checked != 2 || last.Capped {
+		t.Fatalf("last %+v", last)
+	}
+}
+
+func TestLiveOfflineFileIsSkipped(t *testing.T) {
+	root := tempRoot(t)
+	writeFile(t, filepath.Join(root, "normal.txt"))
+	off := writeFile(t, filepath.Join(root, "offline.txt"))
+	p, _ := windows.UTF16PtrFromString(off)
+	a, err := windows.GetFileAttributes(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetFileAttributes(p, a|windows.FILE_ATTRIBUTE_OFFLINE); err != nil {
+		t.Skipf("cannot set the offline attribute: %v", err)
+	}
+	t.Cleanup(func() { windows.SetFileAttributes(p, a) })
+	// A helper holds the offline file, so a check would find it.
+	startHelper(t, "", off)
+
+	src := &spySource{winSource: newWinSource()}
+	if !src.OnlineOnly(off) {
+		t.Fatal("the offline file is not seen as online-only")
+	}
+	evs := runScanWith(t, ctxBG, src, Target{Path: root, Folder: true}, liveEnv())
+	last := evs[len(evs)-1]
+	if !last.Done || last.Err != nil || last.OnlineOnly != 1 || last.Total != 1 || last.Checked != 1 {
+		t.Fatalf("last %+v", last)
+	}
+	if src.wasAsked(off) {
+		t.Fatal("the offline file was checked")
+	}
+	if len(allFound(evs)) != 0 {
+		t.Errorf("found %+v", allFound(evs))
+	}
+	if got, _ := windows.GetFileAttributes(p); got&windows.FILE_ATTRIBUTE_OFFLINE == 0 {
+		t.Error("the offline attribute is gone")
+	}
+
+	// As the target itself it is not checked either.
+	tgt, err := ResolveTarget(off)
+	if err != nil || !tgt.OnlineOnly || tgt.Folder {
+		t.Fatalf("target %+v err %v", tgt, err)
+	}
+	evs = runScanWith(t, ctxBG, src, tgt, liveEnv())
+	if src.wasAsked(off) || evs[len(evs)-1].OnlineOnly != 1 {
+		t.Fatal("the offline file was checked as a target")
+	}
+}
+
+func TestLiveLockedFileThreeLevelsDeep(t *testing.T) {
+	root := tempRoot(t)
+	held := writeFile(t, filepath.Join(root, "a", "b", "c", "held.txt"))
+	for _, p := range []string{"top.txt", `a\one.txt`, `a\b\two.txt`, `a\b\c\three.txt`} {
+		writeFile(t, filepath.Join(root, p))
+	}
+	h := startHelper(t, "", held)
+	tgt, err := ResolveTarget(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := runScanWith(t, ctxBG, newWinSource(), tgt, liveEnv())
+	last := evs[len(evs)-1]
+	if !last.Done || last.Err != nil || last.Checked != 5 {
+		t.Fatalf("last %+v", last)
+	}
+	found := allFound(evs)
+	if len(found) != 1 || found[0].Proc.PID != h.pid || found[0].How != FileOpen {
+		t.Fatalf("found %+v", found)
+	}
+	if !found[0].Proc.Started.Equal(h.id(t).Started) {
+		t.Errorf("start time %v, winproc says %v", found[0].Proc.Started, h.id(t).Started)
+	}
+	rows := BuildRows(found, tgt)
+	if len(rows) != 1 || rows[0].Where != `a\b\c\held.txt` || rows[0].PID != h.pid {
+		t.Fatalf("rows %+v", rows)
+	}
+	if rows[0].refused != nil || rows[0].System {
+		t.Errorf("our helper is refused: %v system %v", rows[0].refused, rows[0].System)
+	}
+}
+
+func TestLiveWorkingFolder(t *testing.T) {
+	base := tempRoot(t)
+	root := filepath.Join(base, "Project-With-A-Long-Name")
+	inner := filepath.Join(root, "inner-folder-name")
+	if err := os.MkdirAll(inner, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	other := tempRoot(t)
+	link := filepath.Join(other, "link")
+	mkJunction(t, link, inner)
+	short := windowsShort(t, inner)
+
+	variants := []struct{ name, dir string }{
+		{"as it is", inner},
+		{"upper case", strings.ToUpper(inner)},
+		{"short name", short},
+		{"through a junction", link},
+	}
+	for _, v := range variants {
+		t.Run(v.name, func(t *testing.T) {
+			if v.dir == "" || (v.name == "short name" && strings.EqualFold(v.dir, inner)) {
+				t.Skip("this volume has no short names")
+			}
+			h := startHelper(t, v.dir)
+			tgt, err := ResolveTarget(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := DoRecheck(ctxBG, newWinSource(), tgt, liveEnv(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range r.Now {
+				if f.Proc.PID == h.pid {
+					if f.How != WorkingFolder {
+						t.Errorf("how %q", f.How)
+					}
+					if rel, ok := Inside(root, f.Path); !ok || !strings.EqualFold(rel, "inner-folder-name") {
+						t.Errorf("path %q is not the true path inside %q", f.Path, root)
+					}
+					return
+				}
+			}
+			t.Fatalf("the helper (PID %d, folder given as %q) was not found among %d findings", h.pid, v.dir, len(r.Now))
+		})
+	}
+}
+
+func windowsShort(t *testing.T, path string) string {
+	t.Helper()
+	in, _ := windows.UTF16PtrFromString(path)
+	buf := make([]uint16, 1024)
+	n, err := windows.GetShortPathName(in, &buf[0], uint32(len(buf)))
+	if err != nil || int(n) >= len(buf) {
+		return ""
+	}
+	return windows.UTF16ToString(buf[:n])
+}
+
+func TestLiveCanonical(t *testing.T) {
+	base := tempRoot(t)
+	real := filepath.Join(base, "Real-Folder-Name")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(tempRoot(t), "link")
+	mkJunction(t, link, real)
+	src := newWinSource()
+	if got := src.Canonical(strings.ToUpper(real)); got != real {
+		t.Errorf("upper case: %q want %q", got, real)
+	}
+	if got := src.Canonical(link); got != real {
+		t.Errorf("junction: %q want %q", got, real)
+	}
+	if s := windowsShort(t, real); s != "" && !strings.EqualFold(s, real) {
+		if got := src.Canonical(s); got != real {
+			t.Errorf("short name: %q want %q", got, real)
+		}
+	}
+	missing := filepath.Join(base, "does-not-exist")
+	if got := src.Canonical(missing); got != "" {
+		t.Errorf("a folder that is not there cannot be told: %q", got)
+	}
+	for _, net := range []string{`\\server\share\x`, `\\?\UNC\server\share`} {
+		start := time.Now()
+		if got := src.Canonical(net); got != net {
+			t.Errorf("%q came back as %q", net, got)
+		}
+		if time.Since(start) > time.Second {
+			t.Errorf("%q took %v: was it opened?", net, time.Since(start))
+		}
+	}
+	// Several goroutines at once, for the race detector's sake and for a plain crash.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); src.Canonical(strings.ToUpper(real)) }()
+	}
+	wg.Wait()
+}
+
+func TestResolveTarget(t *testing.T) {
+	root := tempRoot(t)
+	sub := filepath.Join(root, "Sub-Folder-Name")
+	file := writeFile(t, filepath.Join(sub, "f.txt"))
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(tempRoot(t), "link")
+	mkJunction(t, link, sub)
+
+	ok := func(arg, wantPath string, folder bool) {
+		t.Helper()
+		got, err := ResolveTarget(arg)
+		if err != nil {
+			t.Errorf("%q: %v", arg, err)
+			return
+		}
+		if got.Path != wantPath || got.Folder != folder || got.OnlineOnly {
+			t.Errorf("%q: got %+v, want %q folder=%v", arg, got, wantPath, folder)
+		}
+	}
+	ok(sub, sub, true)
+	ok(sub+`\`, sub, true)
+	ok(sub+`"`, sub, true) // a quoted path that ends in \
+	ok(strings.ToUpper(sub), sub, true)
+	ok(file, file, false)
+	ok(`\\?\`+sub, sub, true)
+	ok(link, sub, true) // a junction is followed
+	if s := windowsShort(t, sub); s != "" && !strings.EqualFold(s, sub) {
+		ok(s, sub, true)
+	}
+	t.Run("relative", func(t *testing.T) {
+		t.Chdir(root)
+		ok("Sub-Folder-Name", sub, true)
+		ok(`.\Sub-Folder-Name\..\Sub-Folder-Name`, sub, true)
+	})
+
+	if _, err := ResolveTarget(filepath.Join(root, "missing")); !errors.Is(err, errNotFound) {
+		t.Errorf("missing: %v", err)
+	}
+	if _, err := ResolveTarget(""); err == nil {
+		t.Error("an empty path was accepted")
+	}
+	for _, p := range []string{`\\server\share`, `\\server\share\dir\file.txt`, `//server/share`, `\\?\UNC\server\share`, `\\.\pipe\x`} {
+		start := time.Now()
+		if _, err := ResolveTarget(p); !errors.Is(err, errNetwork) {
+			t.Errorf("%q: %v", p, err)
+		}
+		if time.Since(start) > 500*time.Millisecond {
+			t.Errorf("%q took %v: was the network touched?", p, time.Since(start))
+		}
+	}
+}
+
+func TestResolveTargetRefusesANetworkDrive(t *testing.T) {
+	old := driveType
+	driveType = func(root string) uint32 {
+		if strings.HasPrefix(strings.ToUpper(root), "Q:") {
+			return windows.DRIVE_REMOTE
+		}
+		return old(root)
+	}
+	t.Cleanup(func() { driveType = old })
+	if _, err := ResolveTarget(`Q:\work`); !errors.Is(err, errNetwork) {
+		t.Fatalf("got %v", err)
+	}
+	if got := newWinSource().Canonical(`Q:\work`); got != `Q:\work` {
+		t.Errorf("a network drive was opened: %q", got)
+	}
+}
+
+func TestResolveTargetOnlineOnlyIsNotOpened(t *testing.T) {
+	root := tempRoot(t)
+	off := writeFile(t, filepath.Join(root, "offline-file-with-a-long-name.txt"))
+	p, _ := windows.UTF16PtrFromString(off)
+	a, _ := windows.GetFileAttributes(p)
+	if err := windows.SetFileAttributes(p, a|windows.FILE_ATTRIBUTE_OFFLINE); err != nil {
+		t.Skipf("cannot set the offline attribute: %v", err)
+	}
+	t.Cleanup(func() { windows.SetFileAttributes(p, a) })
+	got, err := ResolveTarget(strings.ToUpper(off))
+	if err != nil || !got.OnlineOnly || got.Folder {
+		t.Fatalf("got %+v err %v", got, err)
+	}
+	if !strings.EqualFold(got.Path, off) {
+		t.Errorf("path %q", got.Path)
+	}
+	if after, _ := windows.GetFileAttributes(p); after&windows.FILE_ATTRIBUTE_OFFLINE == 0 {
+		t.Error("the attribute changed")
+	}
+}
+
+func TestLiveExists(t *testing.T) {
+	root := tempRoot(t)
+	f := writeFile(t, filepath.Join(root, "a.txt"))
+	src := newWinSource()
+	if !src.Exists(f) || !src.Exists(root) || src.Exists(filepath.Join(root, "nope.txt")) || src.Exists(filepath.Join(root, "nope", "x")) {
+		t.Error("Exists is wrong")
+	}
+}
+
+func TestLiveProcessesAreReadable(t *testing.T) {
+	ps, err := newWinSource().Processes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in, ok := ps.Lookup(uint32(os.Getpid())); !ok || in.Name == "" || len(ps.All()) < 10 {
+		t.Fatalf("self %+v ok %v", in, ok)
+	}
+}
+
+// A 32-bit program shows the system folder in the block a 64-bit reader sees.
+// This one is started elsewhere and then moves into the target.
+func TestLiveWow64ProcessInTheTargetIsFound(t *testing.T) {
+	const exe = `C:\Windows\SysWOW64\cmd.exe`
+	if _, err := os.Stat(exe); err != nil {
+		t.Skipf("no 32-bit command prompt: %v", err)
+	}
+	root := tempRoot(t)
+	inner := filepath.Join(root, "inner")
+	if err := os.MkdirAll(inner, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := tempRoot(t)
+	cmd := exec.Command(exe, "/q", "/k")
+	cmd.Dir = elsewhere
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { cmd.Wait(); close(done) }()
+	t.Cleanup(func() {
+		in.Close()
+		cmd.Process.Kill() // our own child
+		<-done
+	})
+	pid := uint32(cmd.Process.Pid)
+	time.Sleep(300 * time.Millisecond)
+
+	tgt, err := ResolveTarget(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := newWinSource()
+	// Still in the folder it was started in: not a holder of the target.
+	r, err := DoRecheck(ctxBG, src, tgt, liveEnv(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range r.Now {
+		if f.Proc.PID == pid {
+			t.Fatalf("listed before it moved: %+v", f)
+		}
+	}
+	io.WriteString(in, "cd /d "+inner+"\r\n")
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		r, err = DoRecheck(ctxBG, src, tgt, liveEnv(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range r.Now {
+			if f.Proc.PID == pid {
+				if f.How != WorkingFolder || !strings.EqualFold(f.Path, inner) {
+					t.Fatalf("finding %+v", f)
+				}
+				return
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("the 32-bit process (PID %d) working in %s was not found", pid, inner)
+}
+
+// A working folder that is inside the target by its text, but is a junction to
+// somewhere else, does not block the target.
+func TestLiveJunctionInsideTheTargetLeadingOutsideIsNotListed(t *testing.T) {
+	root := tempRoot(t)
+	real := filepath.Join(root, "real")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := tempRoot(t)
+	link := filepath.Join(root, "j")
+	mkJunction(t, link, outside)
+	inReal := startHelper(t, real)
+	inLink := startHelper(t, link)
+
+	tgt, err := ResolveTarget(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := DoRecheck(ctxBG, newWinSource(), tgt, liveEnv(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawReal bool
+	for _, f := range r.Now {
+		switch f.Proc.PID {
+		case inReal.pid:
+			sawReal = f.How == WorkingFolder && strings.EqualFold(f.Path, real)
+		case inLink.pid:
+			t.Errorf("a process working in %s (really %s) is listed: %+v", link, outside, f)
+		}
+	}
+	if !sawReal {
+		t.Errorf("the process working in %s is not listed", real)
+	}
+}
+
+// spyOpener replaces the function that opens a path to learn its true path.
+func spyOpener(t *testing.T) *[]string {
+	t.Helper()
+	var opened []string
+	var mu sync.Mutex
+	old := finalPathOf
+	finalPathOf = func(path string) (string, uint32, bool) {
+		mu.Lock()
+		opened = append(opened, path)
+		mu.Unlock()
+		return old(path)
+	}
+	t.Cleanup(func() { finalPathOf = old })
+	return &opened
+}
+
+func setOffline(t *testing.T, path string) {
+	t.Helper()
+	p, _ := windows.UTF16PtrFromString(path)
+	a, err := windows.GetFileAttributes(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetFileAttributes(p, a|windows.FILE_ATTRIBUTE_OFFLINE); err != nil {
+		t.Skipf("cannot set the offline attribute: %v", err)
+	}
+	t.Cleanup(func() { windows.SetFileAttributes(p, a) })
+}
+
+func TestAnOnlineOnlyTargetIsNeverOpened(t *testing.T) {
+	root := tempRoot(t)
+	file := writeFile(t, filepath.Join(root, "cloud-file.txt"))
+	dir := filepath.Join(root, "cloud-folder")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	setOffline(t, file)
+	setOffline(t, dir)
+	opened := spyOpener(t)
+
+	for _, p := range []string{file, dir} {
+		got, err := ResolveTarget(p)
+		if err != nil || !got.OnlineOnly {
+			t.Fatalf("%s: %+v %v", p, got, err)
+		}
+	}
+	if got := newWinSource().Canonical(dir); !strings.EqualFold(got, dir) {
+		t.Errorf("Canonical gave %q", got)
+	}
+	if len(*opened) != 0 {
+		t.Fatalf("online-only paths were opened: %q", *opened)
+	}
+	// The spy does see an ordinary path, so it would have noticed.
+	if _, err := ResolveTarget(root); err != nil || len(*opened) == 0 {
+		t.Errorf("the spy saw nothing for an ordinary folder: %v %v", *opened, err)
+	}
+}
+
+// Below an online-only folder nothing may be asked about: not the attributes, and
+// not the long name, which Windows reads by listing folders.
+func TestResolveTargetBelowAnOnlineOnlyFolderAsksAboutNothingBelowIt(t *testing.T) {
+	root := tempRoot(t)
+	cloud := offlineFolder(t, root, "cloud")
+	file := writeFile(t, filepath.Join(cloud, "sub", "inner.txt"))
+	var asked []string
+	old := queryAttributes
+	queryAttributes = func(p string) (uint32, error) {
+		asked = append(asked, p)
+		return old(p)
+	}
+	t.Cleanup(func() { queryAttributes = old })
+	opened := spyOpener(t)
+
+	got, err := ResolveTarget(file)
+	if err != nil || !got.OnlineOnly || got.Folder {
+		t.Fatalf("got %+v %v", got, err)
+	}
+	if !strings.EqualFold(got.Path, file) {
+		t.Errorf("path %q, want %q", got.Path, file)
+	}
+	for _, p := range asked {
+		if len(p) > len(cloud) && strings.EqualFold(p[:len(cloud)], cloud) {
+			t.Errorf("asked about %q, below an online-only folder", p)
+		}
+	}
+	if len(*opened) != 0 {
+		t.Errorf("opened %q", *opened)
+	}
+}
+
+func TestResolveTargetUsesTheAttributesOfTheWalk(t *testing.T) {
+	root := tempRoot(t)
+	file := writeFile(t, filepath.Join(root, "a.txt"))
+	dir := filepath.Join(root, "d")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	old := queryAttributes
+	queryAttributes = func(p string) (uint32, error) { n++; return old(p) }
+	t.Cleanup(func() { queryAttributes = old })
+	for p, folder := range map[string]bool{file: false, dir: true} {
+		if got, err := ResolveTarget(p); err != nil || got.Folder != folder {
+			t.Errorf("%s: %+v %v", p, got, err)
+		}
+	}
+	// Once for the online-only check of the true path, and none for the path that was walked.
+	if n > 2 {
+		t.Errorf("%d attribute reads for two targets", n)
+	}
+}
+
+// A junction inside the target that leads to an online-only folder outside it:
+// a program working there is judged by where it really is, not by the text.
+func TestLiveJunctionToAnOnlineOnlyFolderOutsideIsNotListed(t *testing.T) {
+	root := tempRoot(t)
+	real := filepath.Join(root, "real")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := offlineFolder(t, tempRoot(t), "cloud-outside")
+	link := filepath.Join(root, "j")
+	mkJunction(t, link, outside)
+	inReal := startHelper(t, real)
+	inLink := startHelper(t, link)
+
+	tgt, err := ResolveTarget(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened := spyOpener(t)
+	r, err := DoRecheck(ctxBG, newWinSource(), tgt, liveEnv(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawReal bool
+	for _, f := range r.Now {
+		switch f.Proc.PID {
+		case inReal.pid:
+			sawReal = true
+		case inLink.pid:
+			t.Errorf("a program working in %s (really the online-only %s) is listed: %+v", link, outside, f)
+		}
+	}
+	if !sawReal {
+		t.Error("the program in the real folder is not listed")
+	}
+	for _, p := range *opened {
+		if strings.EqualFold(p, link) || strings.HasPrefix(strings.ToLower(p), strings.ToLower(outside)) {
+			t.Errorf("opened %q", p)
+		}
+	}
+}
