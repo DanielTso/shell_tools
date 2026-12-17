@@ -33,3 +33,5 @@ jobs:
         run: ./scripts/build.ps1 -Version 0.0.0-ci -Out dist
       - name: Use the built tools on a dummy project
         run: ./scripts/e2e.ps1 -Bin dist
+      - name: Drive the real screens in a pseudo console
+        run: go test -tags e2e -count=1 -v ./e2e
