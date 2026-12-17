@@ -38,9 +38,9 @@ setTimeout(() => process.exit(0), 20 * 60 * 1000);
     if ($LASTEXITCODE) { throw 'could not make the dummy repo' }
 }
 Add-Content "$shop\src\server.js" '// edit'; Set-Content "$shop\new.txt" 'new'
-New-Item -ItemType Directory -Force "$lab\appdata", "$lab\localappdata" | Out-Null
+New-Item -ItemType Directory -Force "$lab\appdata" | Out-Null
 
-$env:APPDATA = "$lab\appdata"; $env:LOCALAPPDATA = "$lab\localappdata"
+$env:APPDATA = "$lab\appdata"
 $pathBefore = Get-UserPath; $shopBefore = Get-Print $shop; $nbBefore = Get-Print $nb
 $started = @()
 try {
@@ -98,7 +98,7 @@ try {
     $out = $null | & "$bin\pathmedic.exe" restore 19990101-000000 2>&1; Test-That 'restore without --yes in a script exits 2' ($LASTEXITCODE -eq 2) "$LASTEXITCODE $out"
 
     '--- pathmedic writes the real user PATH, and puts it back'
-    $others = Get-OtherValues; $backups = "$lab\localappdata\pathmedic\backups"
+    $others = Get-OtherValues; $backups = [Environment]::GetFolderPath('LocalApplicationData') + '\pathmedic\backups'  # pathmedic asks Windows, not %LOCALAPPDATA%
     $kind, $text = $pathBefore -split '\|', 2
     New-Item -ItemType Directory -Force $backups | Out-Null
     $new = "%USERPROFILE%\e2e-marker;C:\tööls é;$text"
@@ -107,7 +107,7 @@ try {
     @{ version = 1; id = '20200101-000001'; created = '2020-01-01T00:00:00Z'; reason = 'e2e'; type = 'REG_EXPAND_SZ'; length = 5; text = $new } |
         ConvertTo-Json | Set-Content "$backups\20200101-000001.json"
     $out = & "$bin\pathmedic.exe" restore 20200101-000001 --yes 2>&1
-    Test-That 'a damaged backup is refused and PATH is untouched' ($LASTEXITCODE -eq 1 -and (Get-UserPath) -ceq $pathBefore) "$LASTEXITCODE $out"
+    Test-That 'a damaged backup is refused and PATH is untouched' ($LASTEXITCODE -eq 1 -and "$out" -match 'damaged' -and (Get-UserPath) -ceq $pathBefore) "$LASTEXITCODE $out"
     $out = & "$bin\pathmedic.exe" restore 20200101-000000 --yes 2>&1; $code = $LASTEXITCODE
     Test-That 'a restore writes exactly the backup' ($code -eq 0 -and (Get-UserPath) -ceq "ExpandString|$new") "$code $out"
     $made = @(Get-ChildItem $backups | Where-Object Name -notlike '20200101-*')
