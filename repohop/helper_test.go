@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net/http/cgi"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -220,4 +222,29 @@ func mkSymlink(t *testing.T, link, target string) {
 		t.Skip("this machine cannot create symbolic links")
 	}
 	t.Cleanup(func() { os.Remove(link) })
+}
+
+// serveRepos serves the bare repos in root over http on 127.0.0.1 through git's
+// own git-http-backend, and returns the address to put before a repo's name:
+// address + "/name.git". Only the test uses it, and only on the loopback
+// address, so nothing leaves this machine. Repos are read-only here.
+func serveRepos(t *testing.T, root string) string {
+	t.Helper()
+	out, err := exec.Command("git", "--exec-path").Output()
+	if err != nil {
+		t.Fatalf("git --exec-path: %v", err)
+	}
+	backend := filepath.Join(filepath.FromSlash(strings.TrimSpace(string(out))), "git-http-backend.exe")
+	if _, err := os.Stat(backend); err != nil {
+		t.Skipf("git-http-backend.exe is not there (%v), so there is no server for a fetch", err)
+	}
+	h := &cgi.Handler{
+		Path: backend,
+		Env:  []string{"GIT_PROJECT_ROOT=" + root, "GIT_HTTP_EXPORT_ALL=1"},
+		InheritEnv: []string{"PATH", "SystemRoot", "SYSTEMROOT", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+			"GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"},
+	}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	return srv.URL
 }

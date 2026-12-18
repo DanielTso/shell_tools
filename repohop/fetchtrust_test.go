@@ -149,7 +149,7 @@ func TestFetchRefusesANetworkPathRemote(t *testing.T) {
 		gitT(t, work, "remote", "add", "origin", u)
 		var refused repoSettingsError
 		err := testSource(t).Fetch(context.Background(), work)
-		if !errors.As(err, &refused) || !strings.Contains(strings.Join(refused.Keys, " "), "remote.origin.url (a network path)") {
+		if !errors.As(err, &refused) || !strings.Contains(strings.Join(refused.Keys, " "), "remote.origin.url (not a server address)") {
 			t.Errorf("%s: error %v", u, err)
 		}
 	}
@@ -184,7 +184,9 @@ func twoRemotes(t *testing.T) (work, a, b, headA, headB string) {
 		}
 		_ = bare
 	}
-	return work, a, b, headA, headB
+	// remotes are servers: a and b come back as the addresses of the two repos
+	addr := serveRepos(t, root)
+	return work, addr + "/a.git", addr + "/b.git", headA, headB
 }
 
 func hasObject(t *testing.T, repo, sha string) bool {
@@ -258,11 +260,14 @@ func TestFetchNeverReadsTheRemoteNameAsAnOption(t *testing.T) {
 	work, a, _, headA, _ := twoRemotes(t)
 	gitT(t, work, "config", "--local", "remote.-x.url", a)
 	gitT(t, work, "config", "--local", "remote.-x.fetch", "+refs/heads/*:refs/remotes/-x/*")
-	if err := testSource(t).Fetch(context.Background(), work); err != nil {
-		t.Fatal(err)
+	// version 2: such a name is not a plain name, so the fetch is refused before git is asked
+	err := testSource(t).Fetch(context.Background(), work)
+	var refused repoSettingsError
+	if !errors.As(err, &refused) || !strings.Contains(strings.Join(refused.Keys, " "), "remote.-x.url (not a plain name)") {
+		t.Fatalf("error %v", err)
 	}
-	if !hasObject(t, work, headA) {
-		t.Error("a remote whose name starts with - was not fetched")
+	if hasObject(t, work, headA) {
+		t.Error("something was fetched from a remote whose name starts with -")
 	}
 }
 

@@ -90,13 +90,17 @@ func TestOverridesFilters(t *testing.T) {
 		// a repo's own filter is emptied
 		"filter.x.clean": "", "filter.x.smudge": "", "filter.x.process": "", "filter.x.required": "false",
 		"filter.Y.clean": "", "filter.Y.smudge": "", "filter.Y.process": "", "filter.Y.required": "false",
-		"filter.we=ird name.clean": "", "filter.we=ird name.smudge": "", "filter.we=ird name.process": "", "filter.we=ird name.required": "false",
 		"filter.w.clean": "", "filter.w.smudge": "", "filter.w.process": "", "filter.w.required": "false",
 		"filter.cmd.clean": "", "filter.cmd.smudge": "", "filter.cmd.process": "", "filter.cmd.required": "false",
 	}
 	for k, v := range want {
 		if g, ok := find(got, k); !ok || g != v {
 			t.Errorf("%s: got %q (present %v) want %q", k, g, ok, v)
+		}
+	}
+	for _, s := range got {
+		if strings.Contains(s.Key, "we=ird") {
+			t.Errorf("%q was forced although it is not a plain name", s.Key)
 		}
 	}
 	seen := map[string]bool{}
@@ -119,7 +123,7 @@ func TestOverridesNoFilters(t *testing.T) {
 		keys = append(keys, s.Key)
 	}
 	sort.Strings(keys)
-	if !reflect.DeepEqual(keys, []string{"core.fsmonitor", "core.hooksPath"}) {
+	if !reflect.DeepEqual(keys, []string{"core.fsmonitor", "core.hooksPath", "safe.bareRepository"}) {
 		t.Fatalf("keys %v", keys)
 	}
 }
@@ -134,31 +138,35 @@ func TestOverridesKeepUsersSSHCommand(t *testing.T) {
 	}
 }
 
+// fetchAllowedSamples are settings that the fetch list accepts with the value "x"
+// (a server address for the ones that name one).
+var fetchAllowedSamples = []string{
+	"core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates", "core.symlinks",
+	"core.ignorecase", "core.precomposeunicode", "core.autocrlf", "core.eol", "core.safecrlf", "core.longpaths",
+	"core.compression", "core.quotepath", "core.fscache", "core.untrackedcache", "core.preloadindex",
+	"core.sparsecheckout", "core.sparsecheckoutcone", "core.commentchar",
+	"remote.origin.url", "remote.origin.fetch", "remote.origin.pushurl", "remote.origin.tagopt",
+	"remote.origin.prune", "remote.origin.prunetags", "remote.origin.promisor", "remote.origin.partialclonefilter",
+	"remote.origin.skipdefaultupdate", "remote.origin.skipfetchall", "remote.origin.gh-resolved",
+	"remote.pushdefault",
+	"branch.main.remote", "branch.main.merge", "branch.main.rebase", "branch.autosetupmerge", "branch.x.description",
+	"user.name", "user.email", "user.signingkey", "extensions.worktreeconfig", "extensions.objectformat",
+	"pull.rebase", "push.default", "merge.ff", "merge.mine.driver", "rebase.autostash", "rerere.enabled",
+	"init.defaultbranch", "color.ui", "color.diff.old", "status.showuntrackedfiles", "log.showsignature",
+	"gui.encoding", "gitg.x", "submodule.libs/sub.url", "submodule.libs/sub.active", "submodule.libs/sub.branch",
+	"submodule.libs/sub.ignore", "submodule.libs/sub.update", "submodule.active",
+	"commit.gpgsign", "tag.gpgsign", "lfs.repositoryformatversion",
+	// everyday settings that a fetch does not use, or that are forced off
+	"core.hookspath", "core.fsmonitor", "core.editor", "filter.lfs.clean", "filter.lfs.process", "filter.x.required",
+	"diff.algorithm", "diff.renames", "diff.astextplain.binary", "diff.x.wordregex", "diff.ignoresubmodules",
+	"maintenance.auto", "maintenance.strategy", "maintenance.gc.schedule", "gc.auto", "gc.pruneexpire", "gc.reflogexpire", "gc.x.reflogexpire", "gc.autodetach",
+	"gpg.format", "blame.date", "blame.ignorerevsfile",
+	"fetch.prune", "fetch.prunetags", "fetch.parallel", "fetch.writecommitgraph", "fetch.showforcedupdates", "fetch.output", "fetch.fsckobjects", "Fetch.FsckObjects",
+	"CORE.FileMode", "Remote.origin.URL",
+}
+
 func TestUnsafeSettingsAllowList(t *testing.T) {
-	allowed := []string{
-		"core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates", "core.symlinks",
-		"core.ignorecase", "core.precomposeunicode", "core.autocrlf", "core.eol", "core.safecrlf", "core.longpaths",
-		"core.compression", "core.quotepath", "core.fscache", "core.untrackedcache", "core.preloadindex",
-		"core.sparsecheckout", "core.sparsecheckoutcone", "core.commentchar",
-		"remote.origin.url", "remote.origin.fetch", "remote.origin.pushurl", "remote.origin.tagopt",
-		"remote.origin.prune", "remote.origin.prunetags", "remote.origin.promisor", "remote.origin.partialclonefilter",
-		"remote.origin.skipdefaultupdate", "remote.origin.skipfetchall", "remote.origin.gh-resolved",
-		"remote.we=ird.url", "remote.pushdefault",
-		"branch.main.remote", "branch.main.merge", "branch.main.rebase", "branch.autosetupmerge", "branch.x.description",
-		"user.name", "user.email", "user.signingkey", "extensions.worktreeconfig", "extensions.objectformat",
-		"pull.rebase", "push.default", "merge.ff", "merge.mine.driver", "rebase.autostash", "rerere.enabled",
-		"init.defaultbranch", "color.ui", "color.diff.old", "status.showuntrackedfiles", "log.showsignature",
-		"gui.encoding", "gitg.x", "submodule.libs/sub.url", "submodule.libs/sub.active", "submodule.libs/sub.branch",
-		"submodule.libs/sub.ignore", "submodule.libs/sub.update", "submodule.active",
-		"commit.gpgsign", "tag.gpgsign", "lfs.repositoryformatversion",
-		// everyday settings that a fetch does not use, or that are forced off
-		"core.hookspath", "core.fsmonitor", "core.editor", "filter.lfs.clean", "filter.lfs.process", "filter.x.required", "filter.we=ird name.smudge",
-		"diff.algorithm", "diff.renames", "diff.astextplain.binary", "diff.x.wordregex", "diff.x.trustexitcode", "diff.ignoresubmodules",
-		"maintenance.auto", "maintenance.strategy", "maintenance.gc.schedule", "gc.auto", "gc.pruneexpire", "gc.reflogexpire", "gc.x.reflogexpire", "gc.autodetach",
-		"gpg.format", "blame.date", "blame.ignorerevsfile",
-		"fetch.prune", "fetch.prunetags", "fetch.parallel", "fetch.writecommitgraph", "fetch.showforcedupdates", "fetch.output", "fetch.fsckobjects", "Fetch.FsckObjects",
-		"CORE.FileMode", "Remote.origin.URL",
-	}
+	allowed := fetchAllowedSamples
 	base := []setting{{"local", "remote.origin.url", "https://example.com/r.git"}}
 	for _, k := range allowed {
 		value := "x"
@@ -207,14 +215,14 @@ func TestUnsafeSettingsRefusals(t *testing.T) {
 		"lfs.repositoryformatversion2", "tag.forceSignAnnotated", "commit.template", "core.sub.filemode",
 	}
 	for _, k := range refused {
-		for _, scope := range []string{"local", "worktree", "command"} {
+		for _, scope := range []string{"local", "worktree"} { // command is what repohop forces itself
 			got := unsafeSettings([]setting{{scope, k, "run-me"}})
 			if len(got) != 1 || !strings.HasPrefix(got[0], k) {
 				t.Errorf("%s in %s: %v", k, scope, got)
 			}
 		}
 		// the user's own settings are trusted
-		for _, scope := range []string{"global", "system"} {
+		for _, scope := range []string{"global", "system", "command"} {
 			if got := unsafeSettings([]setting{{scope, k, "run-me"}}); len(got) != 0 {
 				t.Errorf("%s from the user's own %s settings: %v", k, scope, got)
 			}
@@ -240,18 +248,18 @@ func TestUnsafeSettingsValues(t *testing.T) {
 	}{
 		{"https url", []setting{remote}, ""},
 		{"scp url", []setting{{"local", "remote.origin.url", "git@example.com:me/r.git"}}, ""},
-		{"drive path", []setting{{"local", "remote.origin.url", `C:\repos\r`}}, ""},
-		{"drive path, forward slashes", []setting{{"local", "remote.origin.url", `C:/repos/r`}}, ""},
-		{"relative path", []setting{{"local", "remote.origin.url", `../r`}}, ""},
-		{"file url, local", []setting{{"local", "remote.origin.url", `file:///C:/repos/r`}}, ""},
-		{"file url, localhost", []setting{{"local", "remote.origin.url", `file://localhost/C:/repos/r`}}, ""},
-		{"unc", []setting{{"local", "remote.origin.url", `\\host\share\r`}}, "remote.origin.url (a network path)"},
-		{"unc, forward", []setting{{"local", "remote.origin.url", `//host/share/r`}}, "remote.origin.url (a network path)"},
-		{"unc, device", []setting{{"local", "remote.origin.url", `\\?\UNC\host\share`}}, "remote.origin.url (a network path)"},
-		{"file url, four slashes", []setting{{"local", "remote.origin.url", `file:////host/share/r`}}, "remote.origin.url (a network path)"},
-		{"file url, host", []setting{{"local", "remote.origin.url", `file://host/share/r`}}, "remote.origin.url (a network path)"},
-		{"file url, no slashes", []setting{{"local", "remote.origin.url", `file:\\host\share`}}, "remote.origin.url (a network path)"},
-		{"file url, upper case", []setting{{"local", "remote.origin.url", `FILE:////host/x`}}, "remote.origin.url (a network path)"},
+		{"drive path", []setting{{"local", "remote.origin.url", `C:\repos\r`}}, "remote.origin.url (not a server address)"},
+		{"drive path, forward slashes", []setting{{"local", "remote.origin.url", `C:/repos/r`}}, "remote.origin.url (not a server address)"},
+		{"relative path", []setting{{"local", "remote.origin.url", `../r`}}, "remote.origin.url (not a server address)"},
+		{"file url, local", []setting{{"local", "remote.origin.url", `file:///C:/repos/r`}}, "remote.origin.url (not a server address)"},
+		{"file url, localhost", []setting{{"local", "remote.origin.url", `file://localhost/C:/repos/r`}}, "remote.origin.url (not a server address)"},
+		{"unc", []setting{{"local", "remote.origin.url", `\\host\share\r`}}, "remote.origin.url (not a server address)"},
+		{"unc, forward", []setting{{"local", "remote.origin.url", `//host/share/r`}}, "remote.origin.url (not a server address)"},
+		{"unc, device", []setting{{"local", "remote.origin.url", `\\?\UNC\host\share`}}, "remote.origin.url (not a server address)"},
+		{"file url, four slashes", []setting{{"local", "remote.origin.url", `file:////host/share/r`}}, "remote.origin.url (not a server address)"},
+		{"file url, host", []setting{{"local", "remote.origin.url", `file://host/share/r`}}, "remote.origin.url (not a server address)"},
+		{"file url, no slashes", []setting{{"local", "remote.origin.url", `file:\\host\share`}}, "remote.origin.url (not a server address)"},
+		{"file url, upper case", []setting{{"local", "remote.origin.url", `FILE:////host/x`}}, "remote.origin.url (not a server address)"},
 		{"the user's own network path", []setting{{"global", "remote.origin.url", `\\host\share\r`}}, ""},
 		{"branch remote is a remote", []setting{remote, {"local", "branch.main.remote", "origin"}}, ""},
 		{"branch remote is dot", []setting{{"local", "branch.main.remote", "."}}, ""},
@@ -259,9 +267,9 @@ func TestUnsafeSettingsValues(t *testing.T) {
 		{"branch remote is not defined", []setting{{"local", "branch.main.remote", "origin"}}, "branch.main.remote (not the name of a remote)"},
 		{"branch remote is a path", []setting{remote, {"local", "branch.main.remote", `\\host\share`}}, "branch.main.remote (not the name of a remote)"},
 		{"hooks path, local", []setting{{"local", "core.hooksPath", ".husky/_"}}, ""},
-		{"hooks path, network", []setting{{"local", "core.hooksPath", `\\host\share`}}, "core.hooksPath (a network path)"},
+		{"hooks path, network", []setting{{"local", "core.hooksPath", `\\host\share`}}, "core.hooksPath (not a plain path)"},
 		{"fsmonitor, a command", []setting{{"local", "core.fsmonitor", "run-me --now"}}, ""},
-		{"fsmonitor, network", []setting{{"local", "core.fsmonitor", `//host/x/hook`}}, "core.fsmonitor (a network path)"},
+		{"fsmonitor, network", []setting{{"local", "core.fsmonitor", `//host/x/hook`}}, "core.fsmonitor (not a plain path)"},
 		{"submodule update", []setting{{"local", "submodule.a.update", "merge"}}, ""},
 		{"submodule update command", []setting{{"local", "submodule.a.update", "!run-me"}}, "submodule.a.update (a command)"},
 		{"submodule update command, spaced", []setting{{"local", "submodule.a.update", " !run-me"}}, "submodule.a.update (a command)"},
@@ -306,7 +314,7 @@ func TestGitEnv(t *testing.T) {
 	force := []setting{{"", "core.fsmonitor", "false"}, {"", "filter.we=ird name.clean", ""}}
 	env := gitEnv(base, `C:\a\b\repo`, force, true)
 	m := envMap(env)
-	for _, gone := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_CONFIG",
+	for _, gone := range []string{"GIT_DIR", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_CONFIG",
 		"GIT_CONFIG_PARAMETERS", "GIT_ATTR_SOURCE", "GIT_NAMESPACE", "SSH_ASKPASS"} {
 		if _, ok := m[gone]; ok {
 			t.Errorf("%s survived", gone)
@@ -320,7 +328,7 @@ func TestGitEnv(t *testing.T) {
 	want := map[string]string{
 		"GIT_CONFIG_GLOBAL": "g", "GIT_CONFIG_NOSYSTEM": "1", "PATH": "p",
 		"GIT_CEILING_DIRECTORIES": `C:\a\b`, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never",
-		"GIT_ASKPASS": "", "GIT_ALLOW_PROTOCOL": "file:git:http:https:ssh", "LC_ALL": "C",
+		"GIT_ASKPASS": "", "GIT_ALLOW_PROTOCOL": "git:http:https:ssh", "GIT_WORK_TREE": `C:\a\b\repo`, "LC_ALL": "C",
 		"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_SSH_COMMAND": "my ssh",
 		"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
 		"GIT_CONFIG_KEY_1": "filter.we=ird name.clean", "GIT_CONFIG_VALUE_1": "",
@@ -382,5 +390,257 @@ func TestGitEnvDoesNotChangeBase(t *testing.T) {
 	gitEnv(base, `C:\r`, nil, true)
 	if !reflect.DeepEqual(base, []string{"GIT_DIR=x", "PATH=p"}) {
 		t.Fatalf("base changed: %v", base)
+	}
+}
+
+// ---- version 2: the read list, the fetch list and what is forced ----
+
+// readPass are the repo's own settings that a read must accept.
+var readPass = []string{
+	"core.repositoryformatversion=0", "core.filemode=false", "core.bare=false", "core.logallrefupdates=true",
+	"core.symlinks=false", "core.ignorecase=true", "remote.origin.url=https://h/x", "remote.origin.url=C:/dev/x",
+	"remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*", "remote.origin.push=refs/heads/main",
+	"branch.main.remote=origin", "branch.main.merge=refs/heads/main", "branch.feat/x.vscode-merge-base=origin/main",
+	"core.hooksPath=.husky/_", "core.worktree=../../../sub", "filter.lfs.clean=git-lfs clean -- %f",
+	"filter.git-crypt.required=true", "lfs.https://h/x.access=basic", "core.sshCommand=ssh -i k",
+	"http.sslVerify=false", "user.name=x", "extensions.worktreeConfig=true", "diff.lfs.textconv=cat",
+	"submodule.libs/a.url=https://h/a", "core.fsmonitor=false", "branch.main.remote=.", "branch.main.pushRemote=origin",
+	"remote.pushdefault=origin", "branch.autosetupmerge=true", "diff.algorithm=patience", "diff.external=x",
+	"core.editor=code --wait", "credential.helper=store", "url.https://h/.insteadOf=x", "extensions.partialClone=origin",
+}
+
+// readFail are settings that a read must refuse, with the scope of the repo.
+var readFail = []string{
+	"diff.orderFile=x", "core.excludesFile=x", "core.attributesFile=x", "core.worktree=//h/s", `core.hooksPath=\\h\s`,
+	"include.path=x", "includeIf.gitdir:x.path=y", "safe.directory=*", "trace2.eventTarget=x", "foo.bar=1",
+	"remote.//h/s/x.url=https://h/x", "remote.a b.url=https://h/x", "filter..clean=x", "filter.\xff.clean=x",
+	"branch.x.remote=//h/s", "branch.x.merge=refs/heads/../../x", "mailmap.file=x", "core.fsmonitor=C:x", "core.sub.filemode=1",
+	"diff.x.orderfile=1", "protocol.ext.allow=always", "core.pager.x=1", "fsmonitor.x=y",
+}
+
+func settingsOf(scope string, lines []string) []setting {
+	var all []setting
+	for _, l := range lines {
+		k, v, _ := strings.Cut(l, "=")
+		all = append(all, setting{scope, k, v})
+	}
+	return all
+}
+
+func TestReadList(t *testing.T) {
+	for _, l := range readPass {
+		for _, scope := range []string{"local", "worktree"} {
+			all := settingsOf(scope, []string{l})
+			if got := notOnReadList(all); len(got) != 0 {
+				t.Errorf("%s (%s) was refused: %v", l, scope, got)
+			}
+		}
+	}
+	for _, l := range readFail {
+		all := settingsOf("local", []string{l})
+		got := notOnReadList(all)
+		if len(got) != 1 || !strings.HasPrefix(got[0], all[0].Key) {
+			t.Errorf("%q was not refused as itself: %v", l, got)
+		}
+	}
+	// the reasons
+	for in, why := range map[setting]string{
+		{"local", "core.worktree", "//h/s"}:          "(not a plain path)",
+		{"local", "remote.a b.url", "x"}:             "(not a plain name)",
+		{"local", "branch.x.remote", "//h/s"}:        "(not the name of a remote)",
+		{"local", "branch.x.merge", "a/../b"}:        "(not a branch name)",
+		{"local", "filter..clean", "x"}:              "(a filter name that cannot be turned off)",
+		{"local", "filter.we=ird name.clean", "x"}:   "(a filter name that cannot be turned off)",
+		{"local", "lfs.https://h/\x01x.access", "x"}: "(an unreadable name)",
+		{"local", "lfs.https://h/\xffx.access", "x"}: "(an unreadable name)",
+		{"local", "branch.\x7f.remote", "origin"}:    "(an unreadable name)",
+		{"local", "includeif.gitdir:x.path", "y"}:    "",
+		{"other", "core.excludesfile", "x"}:          "",
+	} {
+		got := notOnReadList([]setting{in})
+		if len(got) != 1 || !strings.HasSuffix(got[0], why) {
+			t.Errorf("%+v: %q, want the reason %q", in, got, why)
+		}
+	}
+	// each key once, in the order met, with the case git gave
+	got := notOnReadList([]setting{{"local", "Foo.bar", "1"}, {"local", "core.filemode", "x"}, {"local", "baz.q", "1"}, {"worktree", "foo.BAR", "2"}})
+	if !reflect.DeepEqual(got, []string{"Foo.bar", "baz.q"}) {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestUserSettingsAreNotChecked(t *testing.T) {
+	for _, scope := range []string{"system", "global", "command"} {
+		if got := notOnReadList(settingsOf(scope, readFail)); len(got) != 0 {
+			t.Errorf("%s: the read list checked the user's own settings: %v", scope, got)
+		}
+		if got := unsafeSettings(settingsOf(scope, readFail)); len(got) != 0 {
+			t.Errorf("%s: the fetch list checked the user's own settings: %v", scope, got)
+		}
+	}
+	// a scope that is not known counts as the repo's
+	if got := notOnReadList(settingsOf("other", readFail)); len(got) != len(readFail) {
+		t.Errorf("an unknown scope was trusted: %v", got)
+	}
+	if !(setting{Scope: "local"}).isRepo() || !(setting{Scope: "worktree"}).isRepo() || (setting{Scope: "global"}).isRepo() {
+		t.Error("isRepo")
+	}
+}
+
+func TestFetchListIsInsideReadList(t *testing.T) {
+	remote := setting{"local", "remote.origin.url", "https://example.com/r.git"}
+	check := func(k, value string) {
+		t.Helper()
+		all := []setting{remote, {"local", k, value}}
+		if len(unsafeSettings(all)) != 0 {
+			return // the fetch list refuses it: nothing to prove
+		}
+		if got := notOnReadList(all); len(got) != 0 {
+			t.Errorf("the fetch list accepts %s=%q but the read list refuses it: %v", k, value, got)
+		}
+	}
+	for _, k := range fetchAllowedSamples {
+		value := "x"
+		if k == "branch.main.remote" {
+			value = "origin"
+		}
+		if strings.HasSuffix(k, ".url") {
+			value = "https://example.com/r.git"
+		}
+		check(k, value)
+	}
+	for _, l := range readPass {
+		k, v, _ := strings.Cut(l, "=")
+		check(k, v)
+	}
+	// every name the fetch list could take, with plain and odd values
+	for _, k := range []string{"extensions.partialclone", "diff.x.algorithm", "diff.renames", "submodule.a.update", "gc.auto", "gc.x.reflogexpire"} {
+		for _, v := range []string{"x", "origin", "", "//h/s"} {
+			check(k, v)
+		}
+	}
+}
+
+func TestFetchRefusesLocalRemotes(t *testing.T) {
+	for _, u := range []string{".git/upstream", "C:/x", "../x", "file:///C:/x", "file:///%2F/h/s/r", "//h/s/r", "c:x", `\\h\s\r`, "file://h/x", "ext::sh -c x", "-oProxyCommand=x", ""} {
+		got := unsafeSettings([]setting{{"local", "remote.origin.url", u}})
+		if !reflect.DeepEqual(got, []string{"remote.origin.url (not a server address)"}) {
+			t.Errorf("%q: %v", u, got)
+		}
+	}
+}
+
+func TestFetchAcceptsServerAddresses(t *testing.T) {
+	for _, u := range []string{"https://github.com/a/b", "git@github.com:a/b.git", "ssh://git@h:22/a/b"} {
+		if got := unsafeSettings([]setting{{"local", "remote.origin.url", u}}); len(got) != 0 {
+			t.Errorf("%q: %v", u, got)
+		}
+	}
+}
+
+func TestFetchRefusesOddRemoteNames(t *testing.T) {
+	for _, name := range []string{"//h/s/x", `\\h\s\x`, "o\xff", "a b", "", ".x", "-x"} {
+		got := unsafeSettings([]setting{{"local", "remote." + name + ".url", "https://h/x"}})
+		if len(got) != 1 || !strings.HasSuffix(got[0], "(not a plain name)") {
+			t.Errorf("%q: %v", name, got)
+		}
+	}
+}
+
+func TestFetchRefusesPromisorWithoutUrl(t *testing.T) {
+	for _, u := range []string{"", "C:/x", "../x", "file:///C:/x"} {
+		all := []setting{{"local", "remote.p.promisor", "true"}}
+		if u != "" {
+			all = append(all, setting{"local", "remote.p.url", u})
+		}
+		got := unsafeSettings(all)
+		if !containsPrefix(got, "remote.p.promisor (a promisor remote without an address)") {
+			t.Errorf("url %q: %v", u, got)
+		}
+	}
+	ok := []setting{{"local", "remote.p.url", "https://h/x"}, {"local", "remote.p.promisor", "true"}}
+	if got := unsafeSettings(ok); len(got) != 0 {
+		t.Errorf("a promisor remote with an address: %v", got)
+	}
+}
+
+func containsPrefix(list []string, prefix string) bool {
+	for _, s := range list {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestFetchRefusesPartialCloneOfUnknownRemote(t *testing.T) {
+	for _, v := range []string{`\\h\s\x`, "nobody", "", "//h/s"} {
+		got := unsafeSettings([]setting{{"local", "remote.origin.url", "https://h/x"}, {"local", "extensions.partialClone", v}})
+		if !reflect.DeepEqual(got, []string{"extensions.partialClone (not the name of a remote)"}) {
+			t.Errorf("%q: %v", v, got)
+		}
+	}
+	got := unsafeSettings([]setting{{"local", "remote.origin.url", "https://h/x"}, {"local", "extensions.partialClone", "origin"}})
+	if len(got) != 0 {
+		t.Errorf("a partial clone of a remote with an address: %v", got)
+	}
+	// a remote with a local url is not one
+	got = unsafeSettings([]setting{{"local", "remote.origin.url", "C:/x"}, {"local", "extensions.partialClone", "origin"}})
+	if !containsPrefix(got, "extensions.partialClone") {
+		t.Errorf("a partial clone of a local remote: %v", got)
+	}
+}
+
+func TestFetchListNoLongerAllowsOrderFile(t *testing.T) {
+	got := unsafeSettings([]setting{{"local", "diff.orderFile", "x"}, {"local", "diff.x.orderfile", "x"}})
+	if !reflect.DeepEqual(got, []string{"diff.orderFile", "diff.x.orderfile"}) {
+		t.Errorf("got %v", got)
+	}
+	// and the diff names that a fetch could use to start a program or open a file are still refused
+	for _, k := range []string{"diff.external", "diff.tool", "diff.guitool", "diff.x.command", "diff.x.textconv", "diff.x.trustexitcode"} {
+		if got := unsafeSettings([]setting{{"local", k, "x"}}); len(got) != 1 {
+			t.Errorf("%s: %v", k, got)
+		}
+	}
+	for _, k := range []string{"diff.algorithm", "diff.x.xfuncname", "diff.x.funcname", "diff.x.binary", "diff.x.wordregex", "diff.x.cachetextconv", "diff.x.algorithm"} {
+		if got := unsafeSettings([]setting{{"local", k, "x"}}); len(got) != 0 {
+			t.Errorf("%s: %v", k, got)
+		}
+	}
+}
+
+func TestOverrides(t *testing.T) {
+	all := []setting{
+		{"global", "filter.lfs.clean", "x"}, {"local", "filter.x.clean", "y"}, {"local", "filter..clean", "z"},
+		{"local", "filter.we=ird name.clean", "z"}, {"local", "filter.\xff.clean", "z"}, {"global", "core.sshCommand", "plink"},
+	}
+	got := overrides(all)
+	var keys []string
+	for _, s := range got {
+		keys = append(keys, s.Key)
+	}
+	want := []string{"core.fsmonitor", "core.hooksPath", "safe.bareRepository", "core.sshCommand",
+		"filter.lfs.clean", "filter.lfs.smudge", "filter.lfs.process", "filter.lfs.required",
+		"filter.x.clean", "filter.x.smudge", "filter.x.process", "filter.x.required"}
+	if !reflect.DeepEqual(keys, want) {
+		t.Errorf("keys %q\nwant %q", keys, want)
+	}
+	if v, _ := find(got, "safe.bareRepository"); v != "explicit" {
+		t.Errorf("safe.bareRepository=%q", v)
+	}
+	if v, _ := find(got, "filter.x.required"); v != "false" {
+		t.Errorf("filter.x.required=%q", v)
+	}
+}
+
+func TestFetchEnvironmentHasNoFileProtocol(t *testing.T) {
+	for _, reading := range []bool{true, false} {
+		m := envMap(gitEnv([]string{"GIT_ALLOW_PROTOCOL=file:ext"}, `C:\r`, nil, reading))
+		if m["GIT_ALLOW_PROTOCOL"] != "git:http:https:ssh" {
+			t.Errorf("reading %v: %q", reading, m["GIT_ALLOW_PROTOCOL"])
+		}
+		if m["GIT_WORK_TREE"] != `C:\r` {
+			t.Errorf("reading %v: GIT_WORK_TREE %q", reading, m["GIT_WORK_TREE"])
+		}
 	}
 }
