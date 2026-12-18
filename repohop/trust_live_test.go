@@ -664,3 +664,92 @@ func TestTrackedFileThatBecameAFolderIsLookedAtWhenTheWalkStops(t *testing.T) {
 		t.Error("status was started")
 	}
 }
+
+// TestTrackedPathThroughAJunctionThatLeadsOutIsRefused: a repo tracks j1/pl, and
+// j1 has become a junction to a folder with a .git file in it. The walk of the work
+// folder finishes (and says "a way out"), so git is told not to look for new
+// files, but git still follows the .git file under the tracked path: status shows
+// j1/pl as a repo. The tracked paths are looked at whenever there is a note.
+func TestTrackedPathThroughAJunctionThatLeadsOutIsRefused(t *testing.T) {
+	for _, intoGit := range []bool{true, false} {
+		root := tempDir(t)
+		repo := newRepo(t, filepath.Join(root, "r"))
+		other := newRepo(t, filepath.Join(root, "other"))
+		writeFile(t, filepath.Join(repo, "j1", "pl"), "tracked")
+		gitT(t, repo, "add", "j1/pl")
+		gitT(t, repo, "commit", "-q", "-m", "j1")
+		os.RemoveAll(filepath.Join(repo, "j1"))
+		target := filepath.Join(root, "outside")
+		if intoGit {
+			target = filepath.Join(repo, ".git", "x") // rule 4 lets a .git file lie inside .git
+		}
+		writeFile(t, filepath.Join(target, "pl", ".git"), "gitdir: "+filepath.ToSlash(filepath.Join(other, ".git"))+"\n")
+		mkJunction(t, filepath.Join(repo, "j1"), target)
+
+		g := testSource(t)
+		ran := recordCommands(g)
+		_, err := g.State(context.Background(), repo)
+		if err == nil {
+			t.Errorf("into .git %v: the repo was read", intoGit)
+			continue
+		}
+		notChecked(t, err, reasonLink)
+		if started(*ran, "status") {
+			t.Errorf("into .git %v: status was started", intoGit)
+		}
+	}
+}
+
+// A junction that leads out and is not on the way to a tracked path keeps its
+// note, and the repo is still read (an npm-linked package).
+func TestJunctionOutsideOnNoTrackedPathIsStillANote(t *testing.T) {
+	root := tempDir(t)
+	repo := newRepo(t, filepath.Join(root, "r"))
+	writeFile(t, filepath.Join(root, "pkg", "index.js"), "x")
+	mkJunction(t, filepath.Join(repo, "linked"), filepath.Join(root, "pkg"))
+	st, err := testSource(t).State(context.Background(), repo)
+	if err != nil || !strings.Contains(st.NewFilesNote, "linked is a link") {
+		t.Errorf("%+v %v", st, err)
+	}
+}
+
+// Rule 19 must see a nested .git file that is swapped after it was checked.
+func TestNestedGitFilesAreFingerprinted(t *testing.T) {
+	f := newFakeFS()
+	f.plainRepo(`C:\r`)
+	f.plainRepo(`C:\r\other`)
+	f.file(`C:\r\new\.git`, "gitdir: ../other/.git\n")
+	f.plainRepo(`C:\r\nested`)
+	f.file(`C:\r\nested\.git\commondir`, "../../other/.git\n")
+	p, err := checkBeforeGit(context.Background(), f, `C:\r`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := checkWorkFolder(context.Background(), f, p); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`C:\r\new\.git`, `C:\r\nested\.git\commondir`} {
+		if len(p.files[want]) != 64 {
+			t.Errorf("%s: fingerprint %q", want, p.files[want])
+		}
+	}
+	if got, err := p.changed(f); got || err != nil {
+		t.Fatalf("nothing changed: %v %v", got, err)
+	}
+	f.file(`C:\r\new\.git`, "gitdir: //h/s/x\n")
+	if got, _ := p.changed(f); !got {
+		t.Error("a nested .git file that was swapped was not noticed")
+	}
+	f2 := newFakeFS()
+	f2.plainRepo(`C:\r`)
+	f2.plainRepo(`C:\r\nested`)
+	q, _ := checkBeforeGit(context.Background(), f2, `C:\r`)
+	checkWorkFolder(context.Background(), f2, q)
+	if q.files[`C:\r\nested\.git\commondir`] != absent {
+		t.Errorf("a commondir that is not there: %q", q.files[`C:\r\nested\.git\commondir`])
+	}
+	f2.file(`C:\r\nested\.git\commondir`, "//h/s")
+	if got, _ := q.changed(f2); !got {
+		t.Error("a commondir that appeared was not noticed")
+	}
+}

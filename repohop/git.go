@@ -221,9 +221,9 @@ func (g *gitSource) readState(ctx context.Context, path string) (State, error) {
 	if err != nil {
 		return State{}, err
 	}
-	if p.walkIncomplete {
-		// git will not look for new files, but it still follows a .git file in a folder that took
-		// the place of a tracked file
+	if p.walkIncomplete || note != "" {
+		// the walk did not finish, or a link leads out: git will not look for new files, but it
+		// still follows a .git file in a folder or through a link on the way to a tracked path
 		if err := checkTrackedPaths(ctx, fs, p, entries); err != nil {
 			return State{}, err
 		}
@@ -503,7 +503,7 @@ func (g *gitSource) pickRemote(ctx context.Context, repo string, all []setting) 
 		}
 	}
 	branch := ""
-	if out, err := g.git(ctx, repo, nil, true, "symbolic-ref", "--quiet", "HEAD"); err == nil {
+	if out, err := g.git(ctx, repo, overrides(all), true, "symbolic-ref", "--quiet", "HEAD"); err == nil {
 		branch = strings.TrimPrefix(strings.TrimSpace(string(out)), "refs/heads/")
 	} else if ctx.Err() != nil {
 		return "", err

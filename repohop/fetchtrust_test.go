@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -476,5 +477,53 @@ func TestFetchRefusesWorktreeConfigWithoutItsFile(t *testing.T) {
 	writeFile(t, filepath.Join(work, ".git", "config.worktree"), "[core]\n\tbare = false\n")
 	if err := testSource(t).Fetch(context.Background(), work); err != nil {
 		t.Errorf("with config.worktree: %v", err)
+	}
+}
+
+// TestEveryReadingCommandOfAFetchIsForced: symbolic-ref, which picks the remote, runs with
+// the same forced settings as every other reading command. The trace of git shows the
+// settings that were given to each command through its environment.
+func TestEveryReadingCommandOfAFetchIsForced(t *testing.T) {
+	_, work := remoteAndClone(t, tempDir(t))
+	file := filepath.Join(tempDir(t), "trace.json")
+	t.Setenv("GIT_TRACE2_EVENT", file)
+	t.Setenv("GIT_TRACE2_CONFIG_PARAMS", "safe.barerepository,core.fsmonitor,core.hookspath")
+	if err := testSource(t).Fetch(context.Background(), work); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_TRACE2_EVENT", "")
+	data, _ := os.ReadFile(file)
+	sessions := map[string]bool{} // session ids of symbolic-ref commands
+	forced := map[string]int{}
+	for _, line := range strings.Split(string(data), "\n") {
+		var ev struct {
+			Event string   `json:"event"`
+			Sid   string   `json:"sid"`
+			Argv  []string `json:"argv"`
+			Param string   `json:"param"`
+		}
+		if json.Unmarshal([]byte(line), &ev) != nil {
+			continue
+		}
+		switch ev.Event {
+		case "start":
+			for _, a := range ev.Argv {
+				if a == "symbolic-ref" {
+					sessions[ev.Sid] = true
+				}
+			}
+		case "def_param":
+			forced[ev.Sid+" "+strings.ToLower(ev.Param)]++
+		}
+	}
+	if len(sessions) == 0 {
+		t.Fatal("symbolic-ref did not run, so the test proves nothing")
+	}
+	for sid := range sessions {
+		for _, param := range []string{"safe.barerepository", "core.fsmonitor", "core.hookspath"} {
+			if forced[sid+" "+param] == 0 {
+				t.Errorf("symbolic-ref ran without %s forced", param)
+			}
+		}
 	}
 }
