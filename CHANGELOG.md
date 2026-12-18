@@ -6,6 +6,8 @@ Changes that matter to people who use the tools. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-18
+
 ### Added
 
 - `portreaper`: see what is listening on a TCP port and which project folder it belongs to, and stop it after a
