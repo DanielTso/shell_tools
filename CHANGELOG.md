@@ -42,6 +42,7 @@ Changes that matter to people who use the tools. The format follows
 
 - `lockhound` gives the right answer for a file or folder whose name ends in a dot or a space. It used to ask
   about the name without the dot, and could show "nothing found" for a file that was held.
+  A path typed in full with a trailing dot is no longer turned into the name without it.
 
 ### Known limits
 
