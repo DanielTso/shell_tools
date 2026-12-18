@@ -29,6 +29,7 @@ type State struct {
 	LastCommit   time.Time // zero when there are no commits
 	LastFetch    time.Time // zero when not known
 	CommonDir    string    // shared by a repo and its worktrees
+	NewFilesNote string    // "" when new files were counted; otherwise why they were not
 }
 
 // HasCommits reports whether the repo has at least one commit.

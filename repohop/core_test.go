@@ -102,16 +102,17 @@ func TestSortRows(t *testing.T) {
 		mk("dirty-new", 2*time.Hour, dirty),
 		{Repo: Repo{Name: "broken", Label: "broken", Path: `C:\broken`}, Err: errors.New("x")},
 		{Repo: Repo{Name: "Reading-a", Label: "Reading-a", Path: `C:\ra`}},
+		{Repo: Repo{Name: "refused", Label: "refused", Path: `C:\refused`}, Err: notCheckedError{reasonLink, "x"}},
 		mk("tie-b", 3*time.Hour, none),
 		mk("Tie-a", 3*time.Hour, none),
 	}
-	rows[8].State.LastCommit = rows[7].State.LastCommit
+	rows[9].State.LastCommit = rows[8].State.LastCommit
 	SortRows(rows)
 	var got []string
 	for _, r := range rows {
 		got = append(got, r.Label)
 	}
-	want := []string{"dirty-new", "dirty-old", "broken", "clean-new", "Tie-a", "tie-b", "Clean-old", "Reading-a", "reading-b"}
+	want := []string{"dirty-new", "dirty-old", "broken", "refused", "clean-new", "Tie-a", "tie-b", "Clean-old", "Reading-a", "reading-b"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got  %v\nwant %v", got, want)
 	}
@@ -273,5 +274,86 @@ func TestReadAllHangingRepo(t *testing.T) {
 				t.Errorf("row %d not read: %+v", i, r)
 			}
 		}
+	}
+}
+
+func refused(r reason, text string) error { return notCheckedError{r, text} }
+
+func TestNotCheckedRowText(t *testing.T) {
+	r := row(nil, refused(reasonSettings, "the repo's own settings include one that repohop does not know to be harmless: diff.orderfile"))
+	if got := r.SyncText(); got != "not checked" {
+		t.Errorf("sync %q", got)
+	}
+	if got := r.ChangesText(); got != "-" {
+		t.Errorf("changes %q", got)
+	}
+	if !r.NeedsAttention() {
+		t.Error("a refused row must need attention")
+	}
+	nc, ok := r.NotChecked()
+	if !ok || nc.Reason != reasonSettings {
+		t.Errorf("NotChecked gave %v, %v", nc, ok)
+	}
+	wrapped := row(nil, fmt.Errorf("x: %w", refused(reasonLink, "a link")))
+	if _, ok := wrapped.NotChecked(); !ok {
+		t.Error("a wrapped refusal is still a refusal")
+	}
+	if got := wrapped.SyncText(); got != "not checked" {
+		t.Errorf("wrapped sync %q", got)
+	}
+	if _, ok := row(nil, errors.New("fatal")).NotChecked(); ok {
+		t.Error("a git error is not a refusal")
+	}
+	if _, ok := row(withState(func(*State) {}), nil).NotChecked(); ok {
+		t.Error("a read row is not a refusal")
+	}
+	if got := row(nil, errTimeout).SyncText(); got != "timed out" {
+		t.Errorf("timeout sync %q", got)
+	}
+}
+
+func TestGitErrorRowIsNotNotChecked(t *testing.T) {
+	r := row(nil, errors.New("fatal: bad"))
+	if got := r.SyncText(); got != "git error" {
+		t.Errorf("sync %q", got)
+	}
+	if _, ok := r.NotChecked(); ok {
+		t.Error("NotChecked is true for a git error")
+	}
+}
+
+func TestNewFilesNotCountedText(t *testing.T) {
+	note := func(s *State) { s.NewFilesNote = "a link leads out of the repo" }
+	cases := []struct {
+		row       Row
+		want      string
+		attention bool
+	}{
+		{row(withState(note), nil), "clean*", false},
+		{row(withState(func(s *State) { note(s); s.Changed = 4 }), nil), "4 files*", true},
+		{row(withState(func(s *State) { note(s); s.Changed, s.Conflicts = 2, 1 }), nil), "2 files, 1 conflict*", true},
+		{row(withState(func(s *State) {}), nil), "clean", false},
+	}
+	for _, c := range cases {
+		if got := c.row.ChangesText(); got != c.want {
+			t.Errorf("got %q want %q", got, c.want)
+		}
+		if got := c.row.NeedsAttention(); got != c.attention {
+			t.Errorf("%q: attention %v want %v", c.want, got, c.attention)
+		}
+	}
+}
+
+func TestSortRowsPutsNotCheckedWithAttention(t *testing.T) {
+	now := time.Now()
+	s := cleanState()
+	s.LastCommit = now
+	rows := []Row{
+		{Repo: Repo{Name: "fine", Label: "fine", Path: `C:\fine`}, State: &s},
+		{Repo: Repo{Name: "zed", Label: "zed", Path: `C:\zed`}, Err: refused(reasonPath, "x")},
+	}
+	SortRows(rows)
+	if rows[0].Label != "zed" {
+		t.Errorf("a refused row sorts first: %v, %v", rows[0].Label, rows[1].Label)
 	}
 }

@@ -696,6 +696,17 @@ func (m model) attention() int {
 	return n
 }
 
+// notChecked counts the repos that the trust rules refused.
+func (m model) notChecked() int {
+	n := 0
+	for _, r := range m.all {
+		if _, ok := r.NotChecked(); ok {
+			n++
+		}
+	}
+	return n
+}
+
 func (m model) reading() int {
 	n := 0
 	for _, r := range m.all {
@@ -722,6 +733,9 @@ func (m model) headerRight() string {
 		need = "1 needs attention"
 	}
 	right := total + "  " + need
+	if n := m.notChecked(); n > 0 {
+		right += fmt.Sprintf("  %d not checked", n)
+	}
 	if n := m.reading(); n > 0 {
 		right += fmt.Sprintf("  reading %d...", n)
 	}
@@ -733,6 +747,9 @@ func (m model) headerRight() string {
 
 // detail is the second line under the table: what went wrong, or the last fetch.
 func (m model) detail(r Row) string {
+	if nc, ok := r.NotChecked(); ok {
+		return "Not checked: " + nc.Text
+	}
 	switch {
 	case r.Err != nil:
 		return "Could not read: " + r.Err.Error()
@@ -742,10 +759,14 @@ func (m model) detail(r Row) string {
 	if msg, ok := m.fetchFail[commonKey(r)]; ok {
 		return "fetch failed: " + msg
 	}
-	if r.State.LastFetch.IsZero() {
-		return "no fetch recorded"
+	fetch := "no fetch recorded"
+	if !r.State.LastFetch.IsZero() {
+		fetch = "fetched " + Ago(r.State.LastFetch, m.now())
 	}
-	return "fetched " + Ago(r.State.LastFetch, m.now())
+	if note := r.State.NewFilesNote; note != "" {
+		return "* New files were not counted: " + note + "  " + fetch
+	}
+	return fetch
 }
 
 func (m model) fetchWaitText() string {
@@ -852,6 +873,7 @@ func (m model) helpLines(w int) []string {
 		" Esc            clear the filter or close help",
 		" q, Ctrl+C      quit; the folder stays as it was",
 		"",
+		" * new files were not counted, see the line under the list",
 		" The numbers are as of the last fetch. repohop never changes your files;",
 		" it only fetches, when you press f or F.",
 		" While fetches run, leaving waits for them. Ctrl+C a second time leaves now.",

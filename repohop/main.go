@@ -280,12 +280,23 @@ type jsonRow struct {
 	LastFetch      *string `json:"lastFetch"`
 	NeedsAttention bool    `json:"needsAttention"`
 	Error          string  `json:"error"`
+	// NotChecked is true when the trust rules refused to read the repo; Reason
+	// is then one of link, path, gitFolder, include, settings, indexName,
+	// tooBig or changed. NewFilesCounted is false when new files were not
+	// counted, and Note says why.
+	NotChecked      bool   `json:"notChecked"`
+	Reason          string `json:"reason"`
+	NewFilesCounted bool   `json:"newFilesCounted"`
+	Note            string `json:"note"`
 }
 
 func toJSONRow(r Row) jsonRow {
 	j := jsonRow{Name: r.Name, Path: r.Path, Sync: r.syncCode(), NeedsAttention: r.NeedsAttention()}
 	if r.Err != nil {
 		j.Error = r.Err.Error()
+		if nc, ok := r.NotChecked(); ok {
+			j.NotChecked, j.Reason = true, string(nc.Reason)
+		}
 		return j
 	}
 	s := r.State
@@ -307,7 +318,11 @@ func toJSONRow(r Row) jsonRow {
 	if s.HasRemote {
 		j.Unpushed = num(s.Unpushed)
 	}
-	j.Changed, j.Untracked, j.Conflicts = num(s.Changed), num(s.Untracked), num(s.Conflicts)
+	j.Changed, j.Conflicts = num(s.Changed), num(s.Conflicts)
+	j.NewFilesCounted, j.Note = s.NewFilesNote == "", s.NewFilesNote
+	if j.NewFilesCounted {
+		j.Untracked = num(s.Untracked)
+	}
 	j.LastCommit, j.LastFetch = stamp(s.LastCommit), stamp(s.LastFetch)
 	return j
 }

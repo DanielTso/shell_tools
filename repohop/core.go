@@ -22,6 +22,16 @@ type Row struct {
 // Reading reports whether the repo has not been read yet.
 func (r Row) Reading() bool { return r.State == nil && r.Err == nil }
 
+// NotChecked reports whether the trust rules refused to read the repo, and says
+// why. A git failure or a time limit is not a refusal.
+func (r Row) NotChecked() (notCheckedError, bool) {
+	var nc notCheckedError
+	if r.Err != nil && errors.As(r.Err, &nc) {
+		return nc, true
+	}
+	return notCheckedError{}, false
+}
+
 // NeedsAttention means work that could be forgotten, or a repo that could not
 // be checked: an error, anything changed, new or in conflict, or commits that
 // exist only on this computer. Being behind, having no remote, having no
@@ -34,7 +44,8 @@ func (r Row) NeedsAttention() bool {
 	return s != nil && (s.Changed > 0 || s.Untracked > 0 || s.Conflicts > 0 || s.Unpushed > 0)
 }
 
-// ChangesText is the CHANGES column.
+// ChangesText is the CHANGES column. It ends in * when new files were not
+// counted, so that a count that may be too low never reads as plain "clean".
 func (r Row) ChangesText() string {
 	switch {
 	case r.Err != nil:
@@ -43,15 +54,19 @@ func (r Row) ChangesText() string {
 		return "..."
 	}
 	s := r.State
+	star := ""
+	if s.NewFilesNote != "" {
+		star = "*"
+	}
 	n := s.Changed + s.Untracked // a new folder counts once; conflicts are in Changed
 	if n == 0 {
-		return "clean"
+		return "clean" + star
 	}
 	text := plural(n, "file")
 	if s.Conflicts > 0 {
 		text += ", " + plural(s.Conflicts, "conflict")
 	}
-	return text
+	return text + star
 }
 
 func plural(n int, word string) string {
@@ -102,6 +117,9 @@ func (r Row) SyncText() string {
 	case "":
 		return "..."
 	case "unknown":
+		if _, ok := r.NotChecked(); ok {
+			return "not checked"
+		}
 		if errors.Is(r.Err, errTimeout) {
 			return "timed out"
 		}
