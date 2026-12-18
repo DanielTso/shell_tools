@@ -45,9 +45,22 @@ func withSessionLimit(ctx context.Context, n int) context.Context {
 	return context.WithValue(ctx, sessionSlots{}, make(chan struct{}, n))
 }
 
-// errOnlineChanged says a file turned online-only while a lookup waited to be
-// retried. The caller leaves it out and asks again.
-var errOnlineChanged = errors.New("a file became online-only")
+// errStateChanged says a file turned online-only, or into a link, or could no
+// longer be looked at, while a lookup waited to be retried. The caller leaves it
+// out and asks again.
+var errStateChanged = errors.New("a file changed while a lookup waited")
+
+// errNotLookedAt is the reason of a file that could not be looked at.
+var errNotLookedAt = errors.New("the file could not be looked at")
+
+// rootOf is the folder that the files of a target are below: the folder itself,
+// or the folder a file is in.
+func rootOf(t Target) string {
+	if t.Folder {
+		return t.Path
+	}
+	return filepath.Dir(t.Path)
+}
 
 // Counts is what a scan has seen so far.
 type Counts struct {
@@ -203,20 +216,21 @@ func List(ctx context.Context, src Source, root string, limit int) (files []stri
 	return files, c, nil
 }
 
-// askHolders asks Restart Manager about files. When Windows cannot answer at
-// all, splitting the group would not help, so it waits and asks again, three
-// times, and then gives up with the error.
-func askHolders(ctx context.Context, src Source, files []string) ([]locks.Holder, error) {
+// askHolders asks Restart Manager about files, which are all below root. When
+// Windows cannot answer at all, splitting the group would not help, so it waits
+// and asks again, three times, and then gives up with the error.
+func askHolders(ctx context.Context, src Source, root string, files []string) ([]locks.Holder, error) {
 	for try := 0; ; try++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if try > 0 {
-			// Time has passed. A file may have gone online-only meanwhile, and asking
-			// about it would open it.
-			for _, f := range files {
-				if src.OnlineOnly(f) {
-					return nil, errOnlineChanged
+			// Time has passed. A file may have gone online-only or become a link
+			// meanwhile, and asking about it could open it.
+			states := src.States(root, files)
+			for i := range files {
+				if st := stateAt(states, i); st != filePlain && st != fileGone {
+					return nil, errStateChanged
 				}
 			}
 		}
@@ -233,6 +247,14 @@ func askHolders(ctx context.Context, src Source, files []string) ([]locks.Holder
 		case <-time.After(unavailableWait):
 		}
 	}
+}
+
+// stateAt is states[i], or fileUnreadable when the source gave fewer answers than files.
+func stateAt(states []FileState, i int) FileState {
+	if i < len(states) {
+		return states[i]
+	}
+	return fileUnreadable
 }
 
 var errSessionWait = errors.New("waiting for a session ended")
@@ -254,39 +276,47 @@ func holdersLimited(ctx context.Context, src Source, files []string) ([]locks.Ho
 	return src.Holders(files)
 }
 
-// Search finds who holds which of files, which should be one batch. Just before
-// each question it asks again whether each file is online-only, and leaves
-// those out, because asking about a file opens it. A group with a hit, or with
-// an error such as one denied file, is split into 8 parts and each part asked
-// again, until single files are named. A single file that gives an error counts
-// as unreadable. An error means Windows could not answer, or ctx ended.
-func Search(ctx context.Context, src Source, files []string) (held map[string][]locks.Holder, c Counts, err error) {
+// Search finds who holds which of files, which should be one batch, all below
+// root. Just before each question it looks at each file again, and leaves out
+// those that are online-only, because asking about a file opens it, and those
+// that are, or are below, a link now, or could not be looked at: those are
+// counted as unreadable, with the reason. A group with a hit, or with an error
+// such as one denied file, is split into 8 parts and each part asked again,
+// until single files are named. A single file that gives an error counts as
+// unreadable. An error means Windows could not answer, or ctx ended.
+func Search(ctx context.Context, src Source, root string, files []string) (held map[string][]locks.Holder, c Counts, err error) {
 	held = map[string][]locks.Holder{}
-	err = search(ctx, src, files, held, &c)
+	err = search(ctx, src, root, files, held, &c)
 	return held, c, err
 }
 
-func search(ctx context.Context, src Source, files []string, held map[string][]locks.Holder, c *Counts) error {
+func search(ctx context.Context, src Source, root string, files []string, held map[string][]locks.Holder, c *Counts) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	states := src.States(root, files)
 	keep := make([]string, 0, len(files))
-	for _, f := range files {
-		if src.OnlineOnly(f) {
+	for i, f := range files {
+		switch stateAt(states, i) {
+		case fileOnlineOnly:
 			c.OnlineOnly++
-			continue
+		case fileLink:
+			c.unreadable(errBecameLink)
+		case fileUnreadable:
+			c.unreadable(errNotLookedAt)
+		default: // plain, or gone: asked, as nobody can hold what is not there
+			keep = append(keep, f)
 		}
-		keep = append(keep, f)
 	}
 	if len(keep) == 0 {
 		return nil
 	}
-	hs, err := askHolders(ctx, src, keep)
+	hs, err := askHolders(ctx, src, root, keep)
 	if cerr := ctx.Err(); cerr != nil {
 		return cerr
 	}
-	if errors.Is(err, errOnlineChanged) {
-		return search(ctx, src, keep, held, c) // it filters again, and counts the file that went
+	if errors.Is(err, errStateChanged) {
+		return search(ctx, src, root, keep, held, c) // it looks again, and counts the file that changed
 	}
 	if errors.Is(err, locks.ErrUnavailable) {
 		return err
@@ -311,11 +341,21 @@ func search(ctx context.Context, src Source, files []string, held map[string][]l
 	}
 	size := (len(keep) + splitInto - 1) / splitInto
 	for i := 0; i < len(keep); i += size {
-		if err := search(ctx, src, keep[i:min(i+size, len(keep))], held, c); err != nil {
+		if err := search(ctx, src, root, keep[i:min(i+size, len(keep))], held, c); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// unreadable counts a file that was checked in the sense that it was looked at,
+// and could not be read.
+func (c *Counts) unreadable(why error) {
+	c.Checked++
+	c.Unreadable++
+	if c.FirstErr == nil {
+		c.FirstErr = why
+	}
 }
 
 // resolveHeld names the processes behind a Search result, from one snapshot.
@@ -363,6 +403,7 @@ func Scan(ctx context.Context, src Source, t Target, env Env, emit func(Event)) 
 		}
 	}
 
+	searchRoot := rootOf(t)
 	var files []string
 	var c Counts
 	switch {
@@ -401,7 +442,7 @@ func Scan(ctx context.Context, src Source, t Target, env Env, emit func(Event)) 
 				if ctx.Err() != nil {
 					return
 				}
-				held, bc, err := Search(ctx, src, batch)
+				held, bc, err := Search(ctx, src, searchRoot, batch)
 				found, perr := resolveHeld(src, held, env)
 				if err == nil {
 					err = perr
@@ -440,11 +481,14 @@ type Recheck struct {
 type answer struct {
 	holders []locks.Holder
 	err     error
+	dropped bool // the path is a link now, or could not be looked at: nothing is said about it
 }
 
-// DoRecheck asks again about every file in known, each on its own and four at a
-// time because most are still held, and reads every working folder again so new
-// ones appear too. For a file target it always asks about that file. A file that
+// DoRecheck looks at every file in known again, once for all of them, and then
+// asks about each on its own and four at a time because most are still held, and
+// reads every working folder again so new ones appear too. A file that is a link
+// now, or is below one, or could not be looked at, is not asked about and its
+// finding is dropped, even when its process still runs. For a file target it always asks about that file. A file that
 // now gives an error keeps its old findings while their process still runs: a
 // file being deleted gives "access denied" while somebody holds it. If Windows
 // cannot answer, it returns an error and the caller keeps what it has.
@@ -470,7 +514,21 @@ func DoRecheck(ctx context.Context, src Source, t Target, env Env, known []Findi
 		}
 	}
 
+	searchRoot := rootOf(t)
+	states := src.States(searchRoot, files)
 	answers := make([]answer, len(files))
+	// apply puts what a look found into answer i, and says whether the file may be asked about.
+	apply := func(i int, st FileState) bool {
+		switch st {
+		case fileOnlineOnly:
+			answers[i].err = errors.New("online-only") // never asked
+		case fileLink, fileUnreadable:
+			answers[i].dropped = true
+		default:
+			return true
+		}
+		return false
+	}
 	idx := make(chan int, len(files))
 	for i := range files {
 		idx <- i
@@ -485,11 +543,16 @@ func DoRecheck(ctx context.Context, src Source, t Target, env Env, known []Findi
 				if ctx.Err() != nil {
 					return
 				}
-				if src.OnlineOnly(files[i]) {
-					answers[i].err = errors.New("online-only") // never asked
+				if !apply(i, stateAt(states, i)) {
 					continue
 				}
-				answers[i].holders, answers[i].err = askHolders(ctx, src, []string{files[i]})
+				answers[i].holders, answers[i].err = askHolders(ctx, src, searchRoot, []string{files[i]})
+				if errors.Is(answers[i].err, errStateChanged) { // it changed while a retry waited
+					answers[i].err = nil
+					if st := stateAt(src.States(searchRoot, files[i:i+1]), 0); apply(i, st) {
+						answers[i].err = errNotLookedAt // it looks plain again: say nothing rather than guess
+					}
+				}
 			}
 		}()
 	}
@@ -509,6 +572,9 @@ func DoRecheck(ctx context.Context, src Source, t Target, env Env, known []Findi
 	}
 	for i, file := range files {
 		a := answers[i]
+		if a.dropped {
+			continue
+		}
 		if a.err == nil {
 			for _, h := range a.holders {
 				if f, ok := Resolve(h, file, ps, env); ok {

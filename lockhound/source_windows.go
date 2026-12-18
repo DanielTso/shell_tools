@@ -48,19 +48,6 @@ func windowsDir() string {
 	return d
 }
 
-// extended puts \\?\ in front of an absolute path, so that long paths work.
-func extended(p string) string {
-	switch {
-	case strings.HasPrefix(p, `\\?\`):
-		return p
-	case strings.HasPrefix(p, `\\`):
-		return `\\?\UNC\` + p[2:]
-	case len(p) >= 3 && p[1] == ':' && p[2] == '\\':
-		return `\\?\` + p
-	}
-	return p
-}
-
 // isNetworkPath says whether p is on the network, from its text and the type of
 // its drive, without touching the path itself.
 func isNetworkPath(p string) bool {
@@ -86,6 +73,16 @@ type winFolder struct{ n *winNode }
 // errBecameLink, and a part that is online-only is errBecameOnlineOnly: it is
 // looked up and not opened. Only the folder itself stays open.
 func (s *winSource) OpenFolder(path string) (Folder, error) {
+	n, err := openFolderNode(path)
+	if err != nil {
+		return nil, err
+	}
+	return &winFolder{n: n}, nil
+}
+
+// openFolderNode walks path from its drive and returns the node of its last
+// part, which has a handle. See OpenFolder.
+func openFolderNode(path string) (*winNode, error) {
 	rootText, parts, ok := splitRoot(path)
 	if !ok {
 		return nil, fmt.Errorf("not an absolute path: %s", path)
@@ -94,19 +91,20 @@ func (s *winSource) OpenFolder(path string) (Folder, error) {
 	if err != nil {
 		return nil, err
 	}
+	n := cur.(*winNode)
 	for _, part := range parts {
-		next, err := cur.(*winNode).child(part)
-		cur.close()
+		c, err := n.child(part)
+		n.close()
 		if err != nil {
 			return nil, err
 		}
-		cur = next
-		if err := cur.(*winNode).notFolderError(); err != nil {
-			cur.close()
+		n = c.(*winNode)
+		if err := n.notFolderError(); err != nil {
+			n.close()
 			return nil, err
 		}
 	}
-	return &winFolder{n: cur.(*winNode)}, nil
+	return n, nil
 }
 
 // Entries lists the folder through its own handle. A name is a link only when
@@ -144,20 +142,103 @@ func (d *winFolder) Child(name string) (Folder, error) {
 
 func (d *winFolder) Close() { d.n.close() }
 
-// attributes reads the attributes of path without opening it.
-func attributes(path string) (uint32, error) {
-	p, err := windows.UTF16PtrFromString(extended(path))
+// States looks at files, which are all below root, without opening any of them.
+// Each folder is opened once for the call, from root, and let go of before it
+// returns. A file is looked up in the listing of its folder through that
+// folder's handle, so an online-only file is never opened, and a folder that
+// has become a link is found out and not entered.
+func (s *winSource) States(root string, files []string) []FileState {
+	out := make([]FileState, len(files))
+	top, err := openFolderNode(root)
 	if err != nil {
-		return 0, err
+		st := fileUnreadable
+		switch {
+		case errors.Is(err, errBecameLink):
+			st = fileLink
+		case errors.Is(err, errBecameOnlineOnly):
+			st = fileOnlineOnly
+		}
+		for i := range out {
+			out[i] = st
+		}
+		return out
 	}
-	return windows.GetFileAttributes(p)
-}
-
-// OnlineOnly says whether path is not on this PC. An error means false: the
-// question is asked just before a check, and a vanished file is not asked about.
-func (s *winSource) OnlineOnly(file string) bool {
-	a, err := attributes(file)
-	return err == nil && a&onlineOnlyAttrs != 0
+	// folders holds every folder opened for this call, by its path below root. A
+	// folder that could not be opened holds its state instead.
+	type folder struct {
+		n  *winNode
+		st FileState
+	}
+	folders := map[string]*folder{"": {n: top}}
+	defer func() {
+		for _, f := range folders {
+			if f.n != nil {
+				f.n.close()
+			}
+		}
+	}()
+	var open func(parts []string) *folder
+	open = func(parts []string) *folder {
+		key := strings.ToLower(strings.Join(parts, `\`))
+		if f, ok := folders[key]; ok {
+			return f
+		}
+		f := &folder{}
+		folders[key] = f
+		parent := open(parts[:len(parts)-1])
+		if parent.n == nil {
+			f.st = parent.st
+			return f
+		}
+		c, err := parent.n.child(parts[len(parts)-1])
+		if err != nil {
+			f.st = fileUnreadable
+			if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+				f.st = fileGone
+			}
+			return f
+		}
+		n := c.(*winNode)
+		switch nf := n.notFolderError(); {
+		case errors.Is(nf, errBecameLink):
+			f.st = fileLink
+		case errors.Is(nf, errBecameOnlineOnly):
+			f.st = fileOnlineOnly
+		case nf != nil:
+			f.st = fileUnreadable
+		}
+		if f.st != filePlain {
+			n.close()
+			return f
+		}
+		f.n = n
+		return f
+	}
+	for i, file := range files {
+		rel, ok := Inside(root, file)
+		if !ok || rel == "." {
+			out[i] = fileUnreadable
+			continue
+		}
+		parts := strings.Split(rel, `\`)
+		f := open(parts[:len(parts)-1])
+		if f.n == nil {
+			out[i] = f.st
+			continue
+		}
+		e, err := f.n.h.Entry(parts[len(parts)-1])
+		switch {
+		case errors.Is(err, nolink.ErrNotFound):
+			out[i] = fileGone
+		case err != nil: // including a folder that answered for another name
+			out[i] = fileUnreadable
+		case e.IsLink():
+			out[i] = fileLink
+		case e.Attributes&onlineOnlyAttrs != 0:
+			out[i] = fileOnlineOnly
+		}
+	}
+	return out
 }
 
 func (s *winSource) Holders(files []string) ([]locks.Holder, error) { return locks.Holders(files) }

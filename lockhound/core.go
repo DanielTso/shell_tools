@@ -73,12 +73,26 @@ var errBecameLink = errors.New("a folder in the path became a link")
 // not opened.
 var errBecameOnlineOnly = errors.New("a folder became online-only")
 
+// FileState is what a look at a file, just before a question, found.
+type FileState int
+
+const (
+	filePlain      FileState = iota // ask about it
+	fileGone                        // not there now: ask, as today
+	fileOnlineOnly                  // never asked
+	fileLink                        // it, or a folder on the way to it, is a link now
+	fileUnreadable                  // it could not be looked at
+)
+
 // Source reaches the machine. Tests use fakes.
 type Source interface {
 	// OpenFolder opens a folder for listing. path has no link in it: it is walked
 	// from its drive without following, and a link found now is errBecameLink.
 	OpenFolder(path string) (Folder, error)
-	OnlineOnly(file string) bool
+	// States looks at files, which are all below root, just before a question.
+	// Each folder is opened once, from root, without following a link. No file is
+	// opened.
+	States(root string, files []string) []FileState
 	Holders(files []string) ([]locks.Holder, error)
 	Processes() (Processes, error)
 	Canonical(folder string) string // the folder's true path; "" when it cannot be told

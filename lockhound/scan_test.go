@@ -24,19 +24,23 @@ func init() { unavailableWait = time.Millisecond }
 // fakeSource is a whole machine in memory: folders, who holds which file, and a
 // log of every question asked.
 type fakeSource struct {
-	mu         sync.Mutex
-	dirs       map[string][]Entry        // by lower-case folder path
-	dirErr     map[string]error          // a folder that cannot be opened
-	listErr    map[string]error          // a folder that opens but cannot be listed
-	becameLink map[string]bool           // lower-case path of a folder that Child finds is a link now
-	held       map[string][]locks.Holder // by lower-case file path
-	denied     map[string]bool           // Restart Manager refuses these, which fails the whole batch
-	online     map[string]bool           // what OnlineOnly answers, by lower-case path
-	ps         Processes
-	psErr      error
-	canon      map[string]string
-	gone       bool
-	exists     []string // every path Exists was asked about
+	mu            sync.Mutex
+	dirs          map[string][]Entry        // by lower-case folder path
+	dirErr        map[string]error          // a folder that cannot be opened
+	listErr       map[string]error          // a folder that opens but cannot be listed
+	becameLink    map[string]bool           // lower-case path of a folder that Child finds is a link now
+	held          map[string][]locks.Holder // by lower-case file path
+	denied        map[string]bool           // Restart Manager refuses these, which fails the whole batch
+	online        map[string]bool           // files that States says are online-only, by lower-case path
+	linkNow       map[string]bool           // files that States says are links now, or below one
+	unreadableNow map[string]bool           // files that States could not look at
+	missing       map[string]bool           // files that States says are not there
+	stateCalls    [][]string                // every States call, in order
+	ps            Processes
+	psErr         error
+	canon         map[string]string
+	gone          bool
+	exists        []string // every path Exists was asked about
 
 	openedDirs []string // every folder opened
 	openNow    int      // folders opened and not closed
@@ -54,7 +58,8 @@ type fakeSource struct {
 func newFake(ps Processes) *fakeSource {
 	return &fakeSource{
 		dirs: map[string][]Entry{}, dirErr: map[string]error{}, listErr: map[string]error{}, becameLink: map[string]bool{}, held: map[string][]locks.Holder{},
-		denied: map[string]bool{}, online: map[string]bool{}, canon: map[string]string{}, ps: ps,
+		denied: map[string]bool{}, online: map[string]bool{},
+		linkNow: map[string]bool{}, unreadableNow: map[string]bool{}, missing: map[string]bool{}, canon: map[string]string{}, ps: ps,
 	}
 }
 
@@ -142,10 +147,26 @@ func (d *fakeFolder) Close() {
 	}
 }
 
-func (f *fakeSource) OnlineOnly(file string) bool {
+// States answers from the maps of the fake, as the real one does from the folders.
+func (f *fakeSource) States(root string, files []string) []FileState {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.online[lc(file)]
+	f.stateCalls = append(f.stateCalls, append([]string(nil), files...))
+	out := make([]FileState, len(files))
+	for i, file := range files {
+		k := lc(file)
+		switch {
+		case f.linkNow[k]:
+			out[i] = fileLink
+		case f.unreadableNow[k]:
+			out[i] = fileUnreadable
+		case f.online[k]:
+			out[i] = fileOnlineOnly
+		case f.missing[k]:
+			out[i] = fileGone
+		}
+	}
+	return out
 }
 
 func (f *fakeSource) Holders(files []string) ([]locks.Holder, error) {
@@ -464,7 +485,7 @@ func TestSearchFindsTheHeldFile(t *testing.T) {
 			f := newFake(nil)
 			files := fileNames(100)
 			f.holdFile(files[pos], holder(10, "node.exe", started))
-			held, c, err := Search(ctxBG, f, files)
+			held, c, err := Search(ctxBG, f, root, files)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -484,7 +505,7 @@ func TestSearchFindsTheHeldFile(t *testing.T) {
 
 func TestSearchNothingHeldIsOneCall(t *testing.T) {
 	f := newFake(nil)
-	held, c, err := Search(ctxBG, f, fileNames(100))
+	held, c, err := Search(ctxBG, f, root, fileNames(100))
 	if err != nil || len(held) != 0 || f.callCount() != 1 || c.Checked != 100 {
 		t.Fatalf("held %v calls %d counts %+v err %v", held, f.callCount(), c, err)
 	}
@@ -495,7 +516,7 @@ func TestSearchTwoHoldersOfDifferentFiles(t *testing.T) {
 	files := fileNames(100)
 	f.holdFile(files[3], holder(10, "node.exe", started))
 	f.holdFile(files[97], holder(11, "OneDrive.exe", started), holder(10, "node.exe", started))
-	held, _, err := Search(ctxBG, f, files)
+	held, _, err := Search(ctxBG, f, root, files)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -510,7 +531,7 @@ func TestSearchDeniedFileDoesNotHideAHolder(t *testing.T) {
 	files := fileNames(100)
 	f.denied[lc(files[40])] = true
 	f.holdFile(files[70], holder(10, "node.exe", started))
-	held, c, err := Search(ctxBG, f, files)
+	held, c, err := Search(ctxBG, f, root, files)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -526,12 +547,12 @@ func TestSearchKeepsTheReasonOfAFileItCouldNotRead(t *testing.T) {
 	f := newFake(nil)
 	files := fileNames(10)
 	f.denied[lc(files[3])] = true
-	_, c, err := Search(ctxBG, f, files)
+	_, c, err := Search(ctxBG, f, root, files)
 	if err != nil || c.Unreadable != 1 || c.Verified != 9 || !errors.Is(c.FirstErr, windows.ERROR_ACCESS_DENIED) {
 		t.Fatalf("counts %+v err %v", c, err)
 	}
 	// A single file that cannot be read has nothing verified.
-	_, c, _ = Search(ctxBG, f, files[3:4])
+	_, c, _ = Search(ctxBG, f, root, files[3:4])
 	if c.Verified != 0 || c.Unreadable != 1 || c.Checked != 1 || c.FirstErr == nil {
 		t.Fatalf("counts %+v", c)
 	}
@@ -563,7 +584,7 @@ func TestSearchUnavailableIsRetriedNotSplit(t *testing.T) {
 	files := fileNames(100)
 	f.holdFile(files[5], holder(10, "node.exe", started))
 	f.unavailable = 2 // fails twice, then answers
-	held, _, err := Search(ctxBG, f, files)
+	held, _, err := Search(ctxBG, f, root, files)
 	if err != nil || len(held) != 1 {
 		t.Fatalf("held %v err %v", held, err)
 	}
@@ -575,7 +596,7 @@ func TestSearchUnavailableIsRetriedNotSplit(t *testing.T) {
 
 	f = newFake(nil)
 	f.unavailable = -1 // never answers
-	_, _, err = Search(ctxBG, f, files)
+	_, _, err = Search(ctxBG, f, root, files)
 	if !errors.Is(err, locks.ErrUnavailable) {
 		t.Fatalf("err %v", err)
 	}
@@ -594,7 +615,7 @@ func TestSearchLeavesOutAFileThatTurnedOnlineOnly(t *testing.T) {
 	files := fileNames(10)
 	f.online[lc(files[4])] = true
 	f.holdFile(files[4], holder(10, "node.exe", started)) // would be found if it were asked
-	held, c, err := Search(ctxBG, f, files)
+	held, c, err := Search(ctxBG, f, root, files)
 	if err != nil || len(held) != 0 || c.OnlineOnly != 1 || c.Checked != 9 {
 		t.Fatalf("held %v counts %+v err %v", held, c, err)
 	}
@@ -603,11 +624,74 @@ func TestSearchLeavesOutAFileThatTurnedOnlineOnly(t *testing.T) {
 	}
 }
 
+// Just before a question, a path that has become a link, or is below one, is not
+// asked about. It is counted with the files that could not be read, and says why.
+func TestSearchLeavesOutAPathThatBecameALink(t *testing.T) {
+	f := newFake(nil)
+	files := fileNames(3)
+	f.linkNow[lc(files[1])] = true
+	f.holdFile(files[1], holder(10, "node.exe", started)) // would be found if it were asked
+	held, c, err := Search(ctxBG, f, root, files)
+	if err != nil || len(held) != 0 {
+		t.Fatalf("held %v err %v", held, err)
+	}
+	if f.askedAbout(files[1]) {
+		t.Fatalf("Holders was asked about the link: %v", f.calls)
+	}
+	if c.Unreadable != 1 || c.Verified != 2 || c.Checked != 3 || !errors.Is(c.FirstErr, errBecameLink) {
+		t.Errorf("counts %+v", c)
+	}
+	// A file that could not be looked at is left out the same way, with its own reason.
+	g := newFake(nil)
+	g.unreadableNow[lc(files[0])] = true
+	_, c, err = Search(ctxBG, g, root, files)
+	if err != nil || g.askedAbout(files[0]) || c.Unreadable != 1 || c.Verified != 2 || c.FirstErr == nil || errors.Is(c.FirstErr, errBecameLink) {
+		t.Errorf("unreadable: counts %+v err %v calls %v", c, err, g.calls)
+	}
+	// A file that is not there is asked about, as before: nobody holds it.
+	h := newFake(nil)
+	h.missing[lc(files[2])] = true
+	_, c, err = Search(ctxBG, h, root, files)
+	if err != nil || !h.askedAbout(files[2]) || c.Unreadable != 0 || c.Verified != 3 {
+		t.Errorf("missing: counts %+v err %v", c, err)
+	}
+}
+
+// Windows could not answer, and while the lookup waited, a file turned into a
+// link. The second question does not have it.
+func TestSearchRetriesFilterAgain(t *testing.T) {
+	f := newFake(nil)
+	files := fileNames(4)
+	f.unavailable = 1
+	f.onHolders = func([]string) {
+		f.mu.Lock()
+		f.linkNow[lc(files[2])] = true
+		f.mu.Unlock()
+	}
+	_, c, err := Search(ctxBG, f, root, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.calls) != 2 {
+		t.Fatalf("%d calls: %v", len(f.calls), f.calls)
+	}
+	for _, x := range f.calls[1] {
+		if strings.EqualFold(x, files[2]) {
+			t.Fatalf("the retry asked about a file that had turned into a link: %v", f.calls[1])
+		}
+	}
+	if c.Unreadable != 1 || c.Verified != 3 || !errors.Is(c.FirstErr, errBecameLink) {
+		t.Errorf("counts %+v", c)
+	}
+}
+
 func TestSearchStopsWhenCancelled(t *testing.T) {
 	f := newFake(nil)
 	ctx, cancel := context.WithCancel(ctxBG)
 	cancel()
-	if _, _, err := Search(ctx, f, fileNames(5)); !errors.Is(err, context.Canceled) || f.callCount() != 0 {
+	if _, _, err := Search(ctx, f, root, fileNames(5)); !errors.Is(err, context.Canceled) || f.callCount() != 0 {
 		t.Fatalf("err %v calls %d", err, f.callCount())
 	}
 }
@@ -923,6 +1007,59 @@ func TestRecheckDropsDeniedFileWhenItsProcessEnded(t *testing.T) {
 	}
 }
 
+// A finding on a path that is a link now is dropped, though its process still runs.
+func TestRecheckDropsAHolderOnAPathThatBecameALink(t *testing.T) {
+	ps := scanProcs()
+	f := newFake(ps)
+	kept, linked := root+`\kept.txt`, root+`\cache\held.txt`
+	f.holdFile(kept, holder(10, "node.exe", started))
+	f.holdFile(linked, holder(10, "node.exe", started)) // the process is still in the snapshot
+	known := []Finding{knownFinding(t, ps, 10, kept), knownFinding(t, ps, 10, linked)}
+	f.linkNow[lc(linked)] = true
+	r, err := DoRecheck(ctxBG, f, Target{Path: root, Folder: true}, env, known)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Now) != 1 || r.Now[0].Path != kept {
+		t.Fatalf("now %+v", r.Now)
+	}
+	if f.askedAbout(linked) {
+		t.Error("Holders was asked about the link")
+	}
+	// The same for a file that could not be looked at.
+	f = newFake(ps)
+	f.holdFile(linked, holder(10, "node.exe", started))
+	f.unreadableNow[lc(linked)] = true
+	if r, err = DoRecheck(ctxBG, f, Target{Path: root, Folder: true}, env, known[1:]); err != nil || len(r.Now) != 0 {
+		t.Fatalf("unreadable: now %+v err %v", r.Now, err)
+	}
+	// Online-only is as before: never asked, and a known finding stays while its process runs.
+	f = newFake(ps)
+	f.online[lc(linked)] = true
+	if r, err = DoRecheck(ctxBG, f, Target{Path: root, Folder: true}, env, known[1:]); err != nil || len(r.Now) != 1 || f.callCount() != 0 {
+		t.Fatalf("online-only: now %+v err %v calls %d", r.Now, err, f.callCount())
+	}
+	// States are read once for all the files, from the folder the target is in.
+	if len(f.stateCalls) != 1 {
+		t.Errorf("%d States calls", len(f.stateCalls))
+	}
+}
+
+// A file that turns into a link while a retry waits is dropped, not kept.
+func TestRecheckDropsAFileThatTurnsIntoALinkDuringARetry(t *testing.T) {
+	ps := scanProcs()
+	f := newFake(ps)
+	file := root + `\a.txt`
+	known := []Finding{knownFinding(t, ps, 10, file)}
+	f.holdFile(file, holder(10, "node.exe", started))
+	f.unavailable = 1
+	f.onHolders = func([]string) { f.mu.Lock(); f.linkNow[lc(file)] = true; f.mu.Unlock() }
+	r, err := DoRecheck(ctxBG, f, Target{Path: root, Folder: true}, env, known)
+	if err != nil || len(r.Now) != 0 {
+		t.Fatalf("now %+v err %v", r.Now, err)
+	}
+}
+
 func TestApplyKeepsWhatAScanAddedMeanwhile(t *testing.T) {
 	ps := scanProcs()
 	a := knownFinding(t, ps, 10, root+`\a.txt`)
@@ -1059,7 +1196,7 @@ func TestSearchChecksOnlineOnlyAgainBeforeEachRetry(t *testing.T) {
 		f.online[lc(files[2])] = true
 		f.mu.Unlock()
 	}
-	_, c, err := Search(ctxBG, f, files)
+	_, c, err := Search(ctxBG, f, root, files)
 	if err != nil {
 		t.Fatal(err)
 	}

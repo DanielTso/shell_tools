@@ -215,8 +215,8 @@ func TestLiveOfflineFileIsSkipped(t *testing.T) {
 	startHelper(t, "", off)
 
 	src := &spySource{winSource: newWinSource()}
-	if !src.OnlineOnly(off) {
-		t.Fatal("the offline file is not seen as online-only")
+	if st := src.States(root, []string{off}); st[0] != fileOnlineOnly {
+		t.Fatalf("the offline file is not seen as online-only: %v", st)
 	}
 	evs := runScanWith(t, ctxBG, src, Target{Path: root, Folder: true}, liveEnv())
 	last := evs[len(evs)-1]
@@ -520,6 +520,108 @@ func TestResolveTargetKeepsTheLookedAtPart(t *testing.T) {
 	}
 	if got, err = ResolveTarget(cloud); err != nil || !got.OnlineOnly || got.Looked != cloud || got.Path != cloud {
 		t.Errorf("the online-only folder itself: %+v %v", got, err)
+	}
+}
+
+func TestLiveStates(t *testing.T) {
+	root := tempRoot(t)
+	plain := writeFile(t, filepath.Join(root, "plain.txt"))
+	deep := writeFile(t, filepath.Join(root, "d", "e", "deep.txt"))
+	missing := filepath.Join(root, "missing.txt")
+	missingMid := filepath.Join(root, "nope", "x.txt")
+	off := writeFile(t, filepath.Join(root, "off.txt"))
+	setOffline(t, off)
+	cloudDir := offlineFolder(t, root, "cloud")
+	below := filepath.Join(cloudDir, "inner.txt") // below an online-only folder: it is not looked into
+	swapped := writeFile(t, filepath.Join(root, "s", "f.txt"))
+	elsewhere := writeFile(t, filepath.Join(tempRoot(t), "f.txt"))
+	if err := os.Rename(filepath.Join(root, "s"), filepath.Join(root, "s-moved")); err != nil {
+		t.Fatal(err)
+	}
+	mkJunction(t, filepath.Join(root, "s"), filepath.Dir(elsewhere))
+	fileLinkPath := filepath.Join(root, "fl.txt")
+	if out, err := exec.Command("cmd", "/c", "mklink", fileLinkPath, plain).CombinedOutput(); err != nil {
+		t.Logf("cannot make a symbolic link to a file here (%v: %s): that case is left out", err, out)
+		fileLinkPath = ""
+	} else {
+		t.Cleanup(func() { os.Remove(fileLinkPath) })
+	}
+	// A file that is held with no sharing at all. It is only looked up, not opened.
+	held := writeFile(t, filepath.Join(root, "held.txt"))
+	hp, _ := windows.UTF16PtrFromString(held)
+	hh, err := windows.CreateFile(hp, windows.GENERIC_READ, 0, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(hh)
+
+	files := []string{plain, deep, missing, missingMid, off, below, filepath.Join(root, "s", "f.txt"), held, strings.ToUpper(plain)}
+	want := []FileState{filePlain, filePlain, fileGone, fileGone, fileOnlineOnly, fileOnlineOnly, fileLink, filePlain, filePlain}
+	if fileLinkPath != "" {
+		files = append(files, fileLinkPath)
+		want = append(want, fileLink)
+	}
+	_ = swapped
+	got := newWinSource().States(root, files)
+	if len(got) != len(files) {
+		t.Fatalf("%d states for %d files", len(got), len(files))
+	}
+	for i := range files {
+		if got[i] != want[i] {
+			t.Errorf("%s: state %d, want %d", files[i], got[i], want[i])
+		}
+	}
+	// The root itself cannot be read, or is a link: nothing below it is looked at.
+	if got := newWinSource().States(filepath.Join(root, "s"), []string{filepath.Join(root, "s", "f.txt")}); got[0] != fileLink {
+		t.Errorf("below a root that is a link: %v", got)
+	}
+	if got := newWinSource().States(filepath.Join(root, "gone-root"), []string{filepath.Join(root, "gone-root", "f.txt")}); got[0] != fileUnreadable {
+		t.Errorf("below a root that is missing: %v", got)
+	}
+	// A path that is not below the root is not looked up there.
+	if got := newWinSource().States(root, []string{`C:\Windows\notepad.exe`}); got[0] != fileUnreadable {
+		t.Errorf("a file outside the root: %v", got)
+	}
+	// Nothing stays open: the folder can be renamed.
+	if err := os.Rename(filepath.Join(root, "d"), filepath.Join(root, "d2")); err != nil {
+		t.Errorf("a folder cannot be renamed after States: %v", err)
+	}
+}
+
+// A folder that held a file the scan found is swapped for a junction to a folder
+// that has a held file of the same name. The recheck does not report it.
+func TestLiveRecheckDoesNotFollowASwappedJunction(t *testing.T) {
+	base := tempRoot(t)
+	target := filepath.Join(base, "target")
+	inTarget := writeFile(t, filepath.Join(target, "cache", "held.txt"))
+	outside := writeFile(t, filepath.Join(base, "outside", "held.txt"))
+	first := startHelper(t, "", inTarget)
+	second := startHelper(t, "", outside) // holds the file that a followed junction would reach
+
+	tgt, err := ResolveTarget(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := newWinSource()
+	evs := runScanWith(t, ctxBG, src, tgt, liveEnv())
+	found := allFound(evs)
+	if len(found) != 1 || found[0].Proc.PID != first.pid {
+		t.Fatalf("scan found %+v", found)
+	}
+	first.release(t)
+	if err := os.Rename(filepath.Join(target, "cache"), filepath.Join(target, "cache-moved")); err != nil {
+		t.Fatal(err)
+	}
+	mkJunction(t, filepath.Join(target, "cache"), filepath.Dir(outside))
+
+	r, err := DoRecheck(ctxBG, src, tgt, liveEnv(), found)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range r.Now {
+		if f.How == FileOpen {
+			t.Errorf("the recheck reported %+v (helper %d holds the file the junction leads to, helper %d held the old one)", f, second.pid, first.pid)
+		}
 	}
 }
 
