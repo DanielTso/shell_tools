@@ -1,7 +1,7 @@
 # lockhound: design
 
 Status: **approved, built** (2026-12-17). Some hands-on checks are still open. Shared rules are in [ARCHITECTURE](../docs/ARCHITECTURE.md).
-A second version of the link rules is at the end of this file. Daniel approved it on 2026-12-18; it is not built yet.
+A second version of the link rules is at the end of this file. Daniel approved it on 2026-12-18; it is built.
 
 ## Brief
 
@@ -133,7 +133,7 @@ those, and the empty list says `Nothing found in the files that could be checked
 
 ## Links and exact names, version 2
 
-Status: **approved** (2026-12-18), not built yet. It answers findings F11 (medium), F22, F23, F27
+Status: **approved** (2026-12-18), **built** (2026-12-18); the hands-on speed check is still open. It answers findings F11 (medium), F22, F23, F27
 and F29 (low) of the security scan of commit `058cf66`. The matching section for `repohop` is in its
 DESIGN, and both share the new `internal/nolink` package. The plan with exact names and signatures comes next.
 
@@ -277,8 +277,8 @@ Not edited here. One example would be added:
 
 ### Acceptance, version 2
 
-- [ ] A held file whose name ends in a dot is reported, and its neighbour without the dot is not
-- [ ] A folder swapped for a junction after listing is neither entered nor asked about
-- [ ] A link marked offline is refused as a link, and nothing below it is asked about
-- [ ] Working folders are resolved without opening any path a second time by name
+- [x] A held file whose name ends in a dot is reported, and its neighbour without the dot is not (`TestLiveHolderOfANameEndingInADot`, `TestLiveHolderInAFolderEndingInADot` in `internal/locks`)
+- [x] A folder swapped for a junction after listing is neither entered nor asked about (`TestLiveListDoesNotEnterASwappedJunction`, `TestLiveRecheckDoesNotFollowASwappedJunction`, `TestListSkipsAFolderThatBecameALink`, `TestSearchLeavesOutAPathThatBecameALink`, `TestRecheckDropsAHolderOnAPathThatBecameALink`, `TestLiveStates`)
+- [x] A link marked offline is refused as a link, and nothing below it is asked about (`TestLinkWithOfflineMarkIsReadAsALink` on a fake with a network target, `TestLiveJunctionWithOfflineMarkIsReadAsALink` on a real junction; a live symbolic link to the network needs Developer Mode and is skipped without it: `TestLiveSymlinkToTheNetworkIsRefusedWithoutTouchingIt`)
+- [x] Working folders are resolved without opening any path a second time by name (`TestCanonicalFolderOpensNothingByNameAgain`, `TestCanonicalFolderDoesNotOpenANetworkTarget`, `TestLiveWorkingFolder`)
 - [ ] A scan of 45,000 files takes no more than 10% longer than before (hands-on)

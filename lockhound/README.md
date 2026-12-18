@@ -133,6 +133,15 @@ reused PID can never take the place of the process you were shown.
   the network is refused, and one that leads to an online-only file or folder is treated as online-only.
   A working folder is only listed when its true path is inside the path, so a junction inside the folder
   that leads elsewhere does not count.
+- Every path is walked one part at a time, each part opened relative to the folder before it, and every
+  folder is listed through the handle that was checked. A folder that is swapped for a link while a scan
+  runs is not entered, and a file that has become a link is not asked about: it is counted with the files
+  that could not be read, with the reason `a folder in the path became a link`. No handle is kept between
+  steps, so `lockhound` never holds the folder it is asked about.
+- The Windows lookup of who holds a file takes names, not handles, and it is given each path with `\\?\` in
+  front so that a name ending in a dot or a space is taken as written. After the last check there is still
+  a moment, a few milliseconds, before Windows opens the name itself. It cannot be closed without holding
+  the folders open, which `lockhound` does not do.
 - For a 32-bit program the working folder is read from its own 32-bit block. If that cannot be read, the
   program counts among those that could not be checked, and is never guessed from the 64-bit block.
 - A file that is only mapped into memory, with its handle closed, is not found.

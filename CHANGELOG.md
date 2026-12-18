@@ -27,6 +27,8 @@ Changes that matter to people who use the tools. The format follows
   folder name with a curly quote cannot add commands.
 - A very long run of combining characters in a name, branch or path can no longer freeze the screen while it is
   drawn.
+- `lockhound`: a folder swapped for a link during a scan is no longer entered or asked about, and a link that
+  also carries the offline mark is read as a link.
 
 ### Changed
 
@@ -35,6 +37,11 @@ Changes that matter to people who use the tools. The format follows
   push them off the screen.
 - `portreaper` and `lockhound`: the PID column now comes before the process name, and the lists printed by
   `portreaper kill` give the PID first with a shortened name, so an odd name cannot disturb the numbers.
+
+### Fixed
+
+- `lockhound` gives the right answer for a file or folder whose name ends in a dot or a space. It used to ask
+  about the name without the dot, and could show "nothing found" for a file that was held.
 
 ### Known limits
 

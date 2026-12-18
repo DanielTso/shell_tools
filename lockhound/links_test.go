@@ -370,6 +370,37 @@ func TestLinkWithOfflineMarkIsReadAsALink(t *testing.T) {
 	}
 }
 
+// The same with a real junction, which needs no privilege: the offline mark is
+// set on the junction itself, and a path through it must still be followed.
+func TestLiveJunctionWithOfflineMarkIsReadAsALink(t *testing.T) {
+	root := tempRoot(t)
+	real := filepath.Join(root, "real")
+	writeFile(t, filepath.Join(real, "app.dll"))
+	link := filepath.Join(root, "out")
+	mkJunction(t, link, real)
+	setOffline(t, link)
+	// The mark is on the junction and not on what it leads to.
+	if a, err := windows.GetFileAttributes(utf16Ptr(t, real)); err != nil || a&windows.FILE_ATTRIBUTE_OFFLINE != 0 {
+		t.Fatalf("the mark went to the folder behind the junction: %x %v", a, err)
+	}
+	got, err := ResolveTarget(filepath.Join(link, "app.dll"))
+	if err != nil || got.OnlineOnly || got.Path != filepath.Join(real, "app.dll") {
+		t.Fatalf("a junction marked offline was not read as a link: %+v %v", got, err)
+	}
+	if c := newWinSource().Canonical(link); c != real {
+		t.Errorf("Canonical %q, want %q", c, real)
+	}
+}
+
+func utf16Ptr(t *testing.T, s string) *uint16 {
+	t.Helper()
+	p, err := windows.UTF16PtrFromString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 func TestResolveLinksUsesTheLongNamesOfTheFolders(t *testing.T) {
 	f := newFakeLinks()
 	f.dir(`C:\Program Files`)
