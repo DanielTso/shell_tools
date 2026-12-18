@@ -30,10 +30,10 @@ stopping the wrong `node.exe`.
 
 ```
  portreaper                                        3 listeners  (16 system hidden)
- PORT   PROCESS    PID     FOLDER                     COMMAND
->3000   node       21840   C:\dev\bakery_ai_shop      next dev
- 5173   node       9312    C:\dev\shell_tools         vite
- 42050  OneDrive   18048   -                          OneDrive.Sync.Service.exe
+ PORT   PID     PROCESS    FOLDER                     COMMAND
+>3000   21840   node       C:\dev\bakery_ai_shop      next dev
+ 5173   9312    node       C:\dev\shell_tools         vite
+ 42050  18048   OneDrive   -                          OneDrive.Sync.Service.exe
 
  Enter stop   t stop with children   a show all   / filter   r refresh   q quit
 ```

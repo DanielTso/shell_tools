@@ -1,6 +1,7 @@
 # lockhound: design
 
 Status: **approved, built** (2026-12-17). Some hands-on checks are still open. Shared rules are in [ARCHITECTURE](../docs/ARCHITECTURE.md).
+A second version of the link rules is at the end of this file. Daniel approved it on 2026-12-18; it is not built yet.
 
 ## Brief
 
@@ -32,10 +33,10 @@ when the lock clears.
 
 ```
  lockhound  C:\dev\bakery_ai_shop                          checked 4,112 files  live
- PROCESS     PID     HOW              WHERE
->node        21840   working folder   .
- node        21840   file open        .next\trace
- OneDrive    18048   file open        package-lock.json
+ PID     PROCESS     HOW              WHERE
+>21840   node        working folder   .
+ 21840   node        file open        .next\trace
+ 18048   OneDrive    file open        package-lock.json
 
  Enter details   x stop process   r refresh   q quit
 ```
@@ -129,3 +130,153 @@ those, and the empty list says `Nothing found in the files that could be checked
 - [x] A folder containing a junction loop finishes (`TestLiveScanWithJunctionLoopFinishes`)
 - [ ] An online-only OneDrive file stays online-only after a scan. Shown on a stand-in only: a file with the offline attribute is skipped, counted and keeps the attribute (`TestScanNeverAsksAboutOnlineOnlyFiles`, `TestLiveOfflineFileIsSkipped`). Hands-on B on a real OneDrive file is still to do
 - [x] "Nothing found" mentions skipped processes when there were any (`TestTUINothingFoundMentionsSkippedProcesses`)
+
+## Links and exact names, version 2
+
+Status: **approved** (2026-12-18), not built yet. It answers findings F11 (medium), F22, F23, F27
+and F29 (low) of the security scan of commit `058cf66`. The matching section for `repohop` is in its
+DESIGN, and both share the new `internal/nolink` package. The plan with exact names and signatures comes next.
+
+### The problem in plain words
+
+`lockhound` promises not to follow links and not to touch the network. It keeps that promise at the moment
+it looks. The findings are all the same kind of gap: **the thing checked and the thing opened are not the
+same thing.**
+
+- The name differs. Restart Manager is given an ordinary Windows path. Windows drops a dot or a space at
+  the end of a name, so `report.txt.` is opened as `report.txt`, which can be a link the walk skipped (F11).
+- The time differs. A folder is checked, and opened again later by its name. In between, someone who can
+  write there can swap it for a link (F23, F27, F29).
+- The order differs. A link that also carries the "offline" mark was treated as an online-only file and
+  never read as a link (F22).
+
+Who can do this: another account on the same PC, or content the user unpacked. To reach the network the
+attacker also needs to make a symbolic link, which needs Developer Mode or admin. A junction can only lead
+to another local folder.
+
+### What was tested on this machine
+
+Windows 11, no Developer Mode, no admin. Throwaway code in the scratch folder.
+
+| Question | Result |
+|---|---|
+| Two files, `rep.txt` and `rep.txt.`. The one with the dot is held open. Ask Restart Manager about `C:\...\rep.txt.` | **0 holders.** It asked about `rep.txt`. So today's answer for such a file is wrong, not only unsafe |
+| The same question with `\\?\` in front | 1 holder, the right one. `\\?\C:\...\rep.txt` gives 0 |
+| A folder named `sub.` next to `sub` | Same: only the `\\?\` form asks about the right file |
+| A path of 388 characters with `\\?\` in front | Fails, exactly as without it. The short name is still needed |
+| Ask about a file through a junction | Restart Manager follows the junction and names the holder behind it |
+| Open a path part by part, each relative to the handle before, with "do not follow" | Works without admin. A junction is seen and not followed. Names are taken as written |
+
+Not tested: symbolic links, and how often a swap can be timed in practice.
+
+### Rules
+
+1. **Exact names (F11).** `locks.Holders` passes every path with `\\?\` in front, so Restart Manager asks
+   about the name as it is written. A path that is then 260 characters or more is swapped for its short
+   name, also with `\\?\`. If that is still too long, it is `ErrPathTooLong`, as now.
+2. **A link is a link (F22).** When a path is read part by part, the link test comes before the
+   online-only test. A link with the offline mark is read as a link.
+3. **Nothing below an unread part (F22).** An online-only target keeps the part that was looked at
+   separate from what was typed after it. The recheck asks "does it still exist" about the looked-at part
+   only. No call ever gets a path with an unread part in it.
+4. **List through the handle that was checked (F27).** Each folder is opened one part at a time from the
+   target, each part relative to the handle of the one before, with "do not follow", using the shared
+   `internal/nolink` package. The handle says whether it is still a plain folder. Its entries are listed
+   through that handle. A folder that turned into a link is skipped like any link.
+5. **Check again just before asking (F23).** Before each Restart Manager question, and in every recheck,
+   each file is opened again the same way. The parent folders of a batch are opened once. A path that now
+   holds a link, or is one, is left out and counted with the files that could not be read, with the reason
+   `a folder in the path became a link`. The online-only test uses the same handle, not a second lookup by
+   name. A known holder on such a path is dropped, not kept as "still held".
+6. **Working folders by handle (F29).** A process's working folder is walked the same way from the drive.
+   At a link, the target is read from the handle that is already open, and the existing rules decide: a
+   network target is never opened, an unknown kind gives "cannot be told". The true path is asked from the
+   last handle. Nothing is opened again by name.
+7. **No handle is kept.** Every handle is closed before the next step. `lockhound` must never be the
+   program that holds the folder it is asked about.
+
+### Findings and the rule that closes each
+
+| Finding | What it was | Closed by |
+|---|---|---|
+| F11 | Restart Manager opens another name than the one checked | 1 |
+| F22 | A link marked offline is not read as a link, and the path is asked about every 2 seconds | 2, 3 |
+| F23 | A folder swapped for a link after listing | 5. See "Stays open" |
+| F27 (F43) | A subfolder swapped for a link between two levels of the listing | 4 |
+| F29 | Working folders checked by name, then opened by name | 6 |
+
+F20 (the `Check with:` hint) is in `lockhound/tui.go` and is not part of this section.
+
+### What users notice
+
+- Files and folders whose names end in a dot or a space are answered correctly. Today they can show
+  "nothing found" while they are held.
+- No new screen, key or JSON field. A path that turned into a link shows up in the existing "could not be
+  read" count, with its reason.
+- The listing opens each folder a few more times. It must stay within 10% of today's time on 45,000 files.
+
+### Code layout
+
+- `internal/nolink` (new, shared with `repohop`): open part by part without following, read and list
+  through a handle, read a link's target from its handle. **This is a change to the shared architecture**:
+  ARCHITECTURE.md needs the package in its list, and "Walking folders" needs "open what you checked through
+  the same handle". The note on `locks` needs "paths are passed with `\\?\`, so names are taken as written".
+  This file does not edit ARCHITECTURE.md.
+- `internal/locks/rm_windows.go`: rule 1, in `fit`.
+- `lockhound/links_windows.go` and `source_windows.go`: rules 2, 3 and 6. `lockhound/scan.go`: rules 4 and 5.
+  `lockhound/tui.go` is not touched.
+
+### Tests the builder must write
+
+Live tests use only files, junctions and processes the test made, in `t.TempDir()`. No test contacts a
+network: a network target is a fake, and the test asserts that nothing was opened.
+
+- `TestLiveHolderOfANameEndingInADot` (`internal/locks`): `rep.txt` and `rep.txt.` side by side. Holding
+  the dot file: asking about it names the test, asking about `rep.txt` names nobody. Then the other way.
+- `TestLiveHolderInAFolderEndingInADot`: the same for `sub.\g.txt` and `sub\g.txt`.
+- `TestFitAlwaysAddsThePrefix`: table. A short path comes back with `\\?\`; a long one as its short name
+  with `\\?\`; one that is still too long gives `ErrPathTooLong`.
+- `TestLiveLongestPathThatWorks`: finds the longest prefixed path Restart Manager accepts, and fails if it
+  is not the number in `maxPathUnits`.
+- `TestLinkWithOfflineMarkIsReadAsALink`: an entry that is a symbolic link and carries the offline mark, to
+  `\\h\s`: the answer is "network", not "online-only".
+- `TestOnlineOnlyTargetIsNotAskedBelow`: for an online-only folder with a typed rest, the recheck asks
+  "exists" only about the folder.
+- `TestListSkipsAFolderThatBecameALink`: the fake turns a subfolder into a link after its parent was
+  listed. Nothing below it is listed, and it is not counted as unreadable.
+- `TestLiveListDoesNotEnterASwappedJunction`: a hook between two levels swaps a subfolder for a junction to
+  a folder outside the target. No file from outside is listed.
+- `TestSearchLeavesOutAPathThatBecameALink`: Restart Manager is never asked about that path, and it is
+  counted as unreadable with the reason.
+- `TestRecheckDropsAHolderOnAPathThatBecameALink`: the finding is gone after the recheck, even though its
+  process still runs.
+- `TestLiveRecheckDoesNotFollowASwappedJunction`: a held file is found; the test then swaps its folder for
+  a junction to another folder with a held file of the same name. The recheck does not report it.
+- `TestCanonicalFolderOpensNothingByNameAgain`: with a fake, after the walk no call takes a path.
+  `TestLiveWorkingFolder` (as typed, upper case, short name, junction) still passes.
+- `TestCanonicalFolderDoesNotOpenANetworkTarget`: a link to `\\h\s` gives the network stand-in, and
+  nothing at or below the target is opened.
+
+### Proposed wording for SECURITY.md
+
+Not edited here. One example would be added:
+
+```
+- a folder that makes `lockhound` follow a link out of it, or open a network path
+```
+
+### Stays open
+
+- **Restart Manager takes names, not handles.** After rule 5 there is still a moment between the check and
+  Restart Manager's own open. It is a few milliseconds instead of seconds or minutes, and it cannot be
+  closed without holding the folders open, which rule 7 forbids for good reason.
+- Symbolic-link tests run only on a machine that can make one.
+- The 10% speed limit is checked by hand on a real folder.
+
+### Acceptance, version 2
+
+- [ ] A held file whose name ends in a dot is reported, and its neighbour without the dot is not
+- [ ] A folder swapped for a junction after listing is neither entered nor asked about
+- [ ] A link marked offline is refused as a link, and nothing below it is asked about
+- [ ] Working folders are resolved without opening any path a second time by name
+- [ ] A scan of 45,000 files takes no more than 10% longer than before (hands-on)
