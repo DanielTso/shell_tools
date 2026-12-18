@@ -37,6 +37,9 @@ CI (`.github/workflows/ci.yml`) runs the gate, `scripts/e2e.ps1` and the e2e tes
   `Terminate`, which also refuses critical processes, service hosts and the tool's own parent chain
 - `internal/locks`: Restart Manager lookups of who holds a file. A lookup opens the file, so never pass it an
   online-only OneDrive file
+- `internal/nolink`: opening a path part by part without following links. Use it for any file or folder
+  whose name comes from a place that is not trusted. `OpenBase` follows links in its own path, so give it
+  only a drive, a volume or a path the user typed
 - `e2e/` (build tag `e2e`) and `scripts/e2e.ps1`: tests of the built `.exe` files
 
 Each tool has three layers, with dependencies pointing down only:

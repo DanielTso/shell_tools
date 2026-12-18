@@ -65,6 +65,7 @@ C:\dev\shell_tools\
     cli\                  JSON output, exit codes, --version
     winproc\              process name, path, command line, folder, parent, safe terminate
     locks\                who is holding a file (Restart Manager)
+    nolink\               open a path part by part without following links
   portreaper\             main.go, DESIGN.md, and the tool's own files
   lockhound\
   pathmedic\
@@ -145,12 +146,23 @@ alone. Below 60 columns, less important columns drop out before text is cut.
 - One folder, denied file or path of 260 characters makes the whole call fail without results.
 - A lookup opens the file. Never pass in an online-only OneDrive file, because that could download it.
 
+**`nolink`**
+- Opens a path one part at a time, each part relative to the handle of the one before, and never
+  follows a symbolic link or a junction. Reads and lists through the handle it checked.
+- Names are taken as written: `report.txt.` is not `report.txt`. A short 8.3 name finds the entry, which
+  is then opened and reported by its long name. A folder that answers for another name gives
+  `ErrNameMismatch`, which is not "not found".
+- `OpenBase` follows links in its own path, so give it only a drive, a volume or a path the user typed.
+- Tested here: it needs no admin, and it can look at a file that another program holds alone.
+
 **Windows calls used by one tool only** live in that tool's `source_windows.go`, not in a shared
 package. Calls that `x/sys` does not wrap are loaded lazily from the system DLL.
 
 **Walking folders.** Skip symlinks and junctions by checking the reparse tag. Do not skip everything
 that has a reparse point or that Go reports as `ModeIrregular`, because OneDrive files can look like
 that too.
+Open what you checked through the same handle: a name that is checked and then opened again by its
+path can be a different thing the second time.
 
 ## Testing
 
