@@ -83,11 +83,11 @@ waited is told on stderr too, because the screen is gone.
 ```
 
 - **CHANGES** counts changed files plus new files. A new folder counts once, however many files are in it.
-  Merge conflicts are counted in the total and named: `4 files, 1 conflict`.
+  Merge conflicts are counted in the total and named: `4 files, 1 conflict`. A `*` after it means new files were not counted (see Safety).
 - **SYNC** is as of the last fetch. `repohop` does not fetch unless you ask, so `3 to pull` means three
   commits that you know of. The detail line under the table says when the last fetch was.
 - **Needs attention** means uncommitted or new files, a merge conflict, commits that exist only on this
-  computer, or a repo that could not be checked (`timed out`, `git error`). Being behind, having no
+  computer, or a repo that could not be checked (`timed out`, `git error`, `not checked`). Being behind, having no
   remote, having no commits and being detached with nothing unpushed do not count. Repos that need
   attention are listed first, then the rest, newest commit first.
 - Columns drop out below 72 columns (`LAST COMMIT`) and 56 (`BRANCH`), before any text is cut.
@@ -106,7 +106,7 @@ waited is told on stderr too, because the screen is gone.
 - `exclude`: folder names to skip at any depth, ignoring case.
 
 A repo is any folder with a `.git` entry, file or folder, so worktrees and submodules are listed. Repos
-inside repos are found too. Symlinks and junctions are not followed. `repohop` never rewrites the config
+inside repos are found too. Symlinks and junctions are not followed, and one inside a repo is not entered. `repohop` never rewrites the config
 file: a mistake in it is reported with its line number, and you fix it by hand.
 
 ## `--json`
@@ -135,35 +135,75 @@ ASCII (non-ASCII characters are written as `\uXXXX`), so `| ConvertFrom-Json` wo
 
 ## Safety
 
-A repo is not trusted: its own files and settings can make git run a program, write into `.git`, or contact
-another computer, and your login goes with the contact.
+A folder is not trusted. Someone may hand you one (an archive, a USB stick, a shared or synced folder), and
+everything in it, the `.git` folder included, was made by them. They may want to start a program as you, or to
+make Windows open a network path, because Windows then sends your login to that computer. `repohop` is built so
+that listing repos does neither.
+
+**Three layers, each of which works without the others.**
+
+1. **No program can start while reading.** Every git command that only reads runs in a Windows job that allows
+   one process. Git cannot start a filter, a hook, a pager, a helper or a second git, whatever the repo's
+   settings say and however they are spelled. Windows enforces this, not a list of names. At start `repohop`
+   finds a `git.exe` that works alone in such a job (Git for Windows' `cmd\git.exe` is a launcher that does not,
+   so the real one behind it is used). If none works it stops and says so: it never runs git without the limit.
+2. **A closed world.** Before git runs, `repohop` checks that everything git will open is inside the repo's own
+   folders, and that nothing in them is a symbolic link or junction. It opens each file one part at a time, each
+   part relative to the one before, and reads from the handle it checked. A path that a repo's file names (the
+   `gitdir:` line, `commondir`, `objects/info/alternates`, a nested `.git`) must be a plain local path: a drive
+   path or a relative one, with no `\\host`, no `\\?\`, no `C:x`, no part that ends in a dot or a space, and no
+   device name such as `NUL`. A settings file with an `[include]` is refused before git starts, because git
+   follows an include the moment it starts.
+3. **Lists.** The repo's own settings must all be on a list of settings known to be harmless: one list for
+   reading, a shorter one for fetching. `extensions.*` settings are allowed by name and with a checked value,
+   because some carry a place (`extensions.refStorage=files://...` makes git read its refs from there). Your
+   own git settings (system and global) are trusted and not checked.
+
+**`not checked`.** A repo that fails a check is never shown as clean. SYNC says `not checked`, CHANGES says `-`,
+the repo counts as needing attention, and the line under the table says why: a link inside the git folder, a
+path that is not plain, a git folder that is not usable, an include, a setting that is not on the list (the
+keys are named), an index name outside the repo, too many entries to check, or `the repo changed while it was
+being read` (press `r`). You can still go to such a repo with `Enter`. In `--json` the same row has
+`"notChecked": true` and a `reason`. There is no switch to trust a repo: move a setting to your own git config,
+or ask for it to be added to the list.
+
+**`*` after CHANGES** (`4 files*`, `clean*`) means new files were not counted, and the line under the table says
+why: a junction or link in the repo leads out of it, or into a `.git` folder, or into a place that was not
+looked at (an `npm link`ed package leads out, for example), or the repo holds more than 300,000 files and
+folders, or part of it could not be listed. Git is then told not to look for new files at all. Changes to
+tracked files are still counted, and the folders on the way to every tracked file are still looked at.
+
+**What you may lose.** Repos with an `[include]`, a path setting such as `core.excludesFile`,
+`core.attributesFile` or `diff.orderFile`, a section or extension that is not on the list, a link inside `.git`,
+quoted alternates, or an index name with `:`, `\` or `..` show `not checked`. So does a repo whose folder name,
+or the name of any folder above it, ends in a dot or a space. A repo that is under no folder in `roots` is
+reached from its drive letter, so `repohop` needs permission to list the folders above it; without it the repo
+shows `not checked` (it fails closed). A fetch from a local folder, a `file:` address or a remote whose name has
+odd characters is refused: fetch those by hand.
 
 - Reading uses `git --no-optional-locks`, so git does not write to the repo while looking. Nothing inside
   any `.git` folder changes.
-- **No network paths.** Before git runs in a repo, `repohop` reads the repo's `.git` file, `commondir`, config
-  files, chain of `objects/info/alternates` and each checked-out submodule's `.git` file, config and
-  alternates. If any of them leads to a network path (`\\host`), git is not run there, because Windows would
-  contact that host and send it your login. The same goes for `include.path`, `core.worktree`,
-  `core.excludesFile`, `core.attributesFile` and `core.hooksPath`. The row shows why. Your own git settings
-  are trusted. A repo with more than 2000 submodules is not read.
 - **Every git filter is turned off while reading and fetching, yours included.** That stops the repo's own
   settings from running programs through the filter, which Git LFS makes possible (`lfs.extension.*`).
   The cost: in a repo that uses Git LFS or another filter, a file that was touched (saved without changing
   it) can show as changed. Nothing is written into `.git` either way.
-- **A fetch needs a repo whose own settings are all on a list of harmless ones**: the ordinary clone
-  settings (`core.filemode`, `core.autocrlf` and similar), `remote.<name>.url`/`fetch` and similar,
-  `branch.*`, `user.*`, everyday settings that are forced off anyway (`core.hooksPath`, `core.fsmonitor`,
-  `core.editor`, `filter.*`), `diff.*` (except the ones that name a program), `gc.*`, `maintenance.*`,
-  `blame.*`, `gpg.format` and a few `fetch.*` settings such as `fetch.prune`. Anything else, such as `http.*`,
-  `url.*.insteadOf`, `remote.*.proxy`, `credential.*`, `core.sshCommand`, `fetch.bundleURI` or `include.path`,
-  can run a program or send your login to a server the repo chose, and a setting for one address beats
-  anything this tool could force, so the fetch is refused. The message names the keys. If you trust the repo,
-  run `git fetch` there yourself. A remote that is a network path is refused too. Submodules usually have
-  `core.worktree` set, which is not on the list, so they are not fetched either.
+- **A fetch needs a repo whose own settings are all on the fetch list**: the ordinary clone settings
+  (`core.filemode`, `core.autocrlf` and similar), `remote.<name>.url`/`fetch` and similar, `branch.*`, `user.*`,
+  everyday settings that are forced off anyway (`core.hooksPath`, `core.fsmonitor`, `core.editor`, `filter.*`),
+  `diff.*` (except the ones that name a program or a file), `gc.*`, `maintenance.*`, `blame.*`, `gpg.format` and
+  a few `fetch.*` settings such as `fetch.prune`. Anything else, such as `http.*`, `url.*.insteadOf`,
+  `remote.*.proxy`, `credential.*`, `core.sshCommand`, `fetch.bundleURI` or `include.path`, can run a program
+  or send your login to a server the repo chose, and a setting for one address beats anything this tool could
+  force, so the fetch is refused. The message names the keys. If you trust the repo, run `git fetch` there
+  yourself. A remote's address must be a server (`https://`, `http://`, `ssh://`, `git://`, or `user@host:path`)
+  and its name a plain name; a remote that is a local folder or a network path is refused.
+- **While a fetch runs, the repo's settings files are held open** so that nothing can change them between the
+  check and the fetch. Another git command that writes settings in that repo fails until the fetch ends.
 - **A fetch picks its remote itself**: the remote of the current branch, else the only remote, else `origin`.
   With none of these it fetches nothing and says so. A repo with a file in `.git/remotes` or `.git/branches`
   (an old way to name a remote that git still reads) is not fetched.
-- Fetch never asks for a login: a missing login shows as an error, not as a hidden prompt.
+- Fetch never asks for a login: a missing login shows as an error, not as a hidden prompt. It cannot run in the
+  one-process job, because it needs ssh and a login helper, so it rests on the fetch list and the held files.
 - Each repo has 10 seconds to be read and 60 to be fetched. A slow repo shows `timed out` and does not
   hold up the others. The limit ends git and everything git started. Before `repohop` ends it waits a
   moment for any git that is not yet under that control, so none is left behind.
@@ -171,6 +211,11 @@ another computer, and your login goes with the contact.
 - `o` starts `Code.exe` directly, never `code.cmd`, so `&` or `%` in a folder name cannot run as a command.
 - If `APPDATA` is not set, `repohop` says so and stops, instead of putting a config file in the current
   folder.
+
+**Known limit.** If another account or a sync program changes a repo while `repohop` is reading it, `repohop`
+notices afterwards and shows the repo as not checked, but a contact may already have happened. No program can be
+started that way. A drive letter that Windows maps to a network share counts as local: you set it up, and your
+login goes there already.
 
 ## Notes
 

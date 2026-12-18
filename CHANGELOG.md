@@ -19,6 +19,11 @@ Changes that matter to people who use the tools. The format follows
 
 ### Security
 
+- `repohop`: no program can start while repos are read. Reading runs git in a one-process job, and everything git
+  could be sent to (the `.git` file, `commondir`, alternates, settings files, the index, nested `.git` files,
+  links) is checked in Go first, through opens that do not follow links. A repo can no longer make `repohop`, or
+  the git it runs, open a network path or read refs from another place while repos are listed. A fetch from a
+  local folder is refused.
 - `portreaper` and `lockhound` no longer crash, or write one byte past a buffer, when another program sets an
   odd length for its own working folder.
 - `portreaper`: a program name with a hidden-text control character can no longer hide the real PID and port in the
@@ -30,6 +35,13 @@ Changes that matter to people who use the tools. The format follows
 
 ### Changed
 
+- `repohop` shows a repo it cannot check safely as `not checked`, with the reason, and a `*` after CHANGES when
+  new files were not counted. A repo whose own settings include something that is not known to be harmless, an
+  `[include]`, a link inside `.git`, or a path that is not a plain local path is no longer read. `--json` has
+  four new fields: `notChecked`, `reason`, `newFilesCounted` and `note`.
+- `repohop`: a fetch from a local folder, a `file:` address or a remote with an odd name is refused. Fetch those
+  by hand. While a fetch runs, the repo's settings files are held, so another git command that writes settings
+  there fails until it ends.
 - `portreaper` and `lockhound`: the stop confirmation and the messages after it now lead with the PID and port,
   for example `Stop PID 10 on port 3000: node?`, and the program's name comes last, so a long or odd name cannot
   push them off the screen.
