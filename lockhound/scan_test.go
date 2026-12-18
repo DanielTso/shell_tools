@@ -24,17 +24,23 @@ func init() { unavailableWait = time.Millisecond }
 // fakeSource is a whole machine in memory: folders, who holds which file, and a
 // log of every question asked.
 type fakeSource struct {
-	mu     sync.Mutex
-	dirs   map[string][]Entry // by lower-case folder path
-	dirErr map[string]error
-	held   map[string][]locks.Holder // by lower-case file path
-	denied map[string]bool           // Restart Manager refuses these, which fails the whole batch
-	online map[string]bool           // what OnlineOnly answers, by lower-case path
-	ps     Processes
-	psErr  error
-	canon  map[string]string
-	gone   bool
-	exists []string // every path Exists was asked about
+	mu         sync.Mutex
+	dirs       map[string][]Entry        // by lower-case folder path
+	dirErr     map[string]error          // a folder that cannot be opened
+	listErr    map[string]error          // a folder that opens but cannot be listed
+	becameLink map[string]bool           // lower-case path of a folder that Child finds is a link now
+	held       map[string][]locks.Holder // by lower-case file path
+	denied     map[string]bool           // Restart Manager refuses these, which fails the whole batch
+	online     map[string]bool           // what OnlineOnly answers, by lower-case path
+	ps         Processes
+	psErr      error
+	canon      map[string]string
+	gone       bool
+	exists     []string // every path Exists was asked about
+
+	openedDirs []string // every folder opened
+	openNow    int      // folders opened and not closed
+	onEntries  func(path string)
 
 	calls       [][]string // every Holders call, in order
 	psCalls     int
@@ -47,7 +53,7 @@ type fakeSource struct {
 
 func newFake(ps Processes) *fakeSource {
 	return &fakeSource{
-		dirs: map[string][]Entry{}, dirErr: map[string]error{}, held: map[string][]locks.Holder{},
+		dirs: map[string][]Entry{}, dirErr: map[string]error{}, listErr: map[string]error{}, becameLink: map[string]bool{}, held: map[string][]locks.Holder{},
 		denied: map[string]bool{}, online: map[string]bool{}, canon: map[string]string{}, ps: ps,
 	}
 }
@@ -77,17 +83,63 @@ func (f *fakeSource) addFile(path string) {
 // holdFile makes pid hold path.
 func (f *fakeSource) holdFile(path string, hs ...locks.Holder) { f.held[lc(path)] = hs }
 
-func (f *fakeSource) ReadDir(dir string) ([]Entry, error) {
+// fakeFolder is a folder opened from the fake. The fake counts how many are open.
+type fakeFolder struct {
+	f      *fakeSource
+	path   string
+	closed bool
+}
+
+// open opens a folder of the fake: it fails the way a folder that cannot be read does.
+func (f *fakeSource) open(path string) (Folder, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := f.dirErr[lc(dir)]; err != nil {
+	if err := f.dirErr[lc(path)]; err != nil {
 		return nil, err
 	}
-	es, ok := f.dirs[lc(dir)]
-	if !ok {
+	if _, ok := f.dirs[lc(path)]; !ok {
 		return nil, windows.ERROR_PATH_NOT_FOUND
 	}
-	return append([]Entry(nil), es...), nil
+	f.openedDirs = append(f.openedDirs, path)
+	f.openNow++
+	return &fakeFolder{f: f, path: path}, nil
+}
+
+func (f *fakeSource) OpenFolder(path string) (Folder, error) { return f.open(path) }
+
+func (d *fakeFolder) Entries() ([]Entry, error) {
+	d.f.mu.Lock()
+	hook := d.f.onEntries
+	d.f.mu.Unlock()
+	if hook != nil {
+		hook(d.path)
+	}
+	d.f.mu.Lock()
+	defer d.f.mu.Unlock()
+	if err := d.f.listErr[lc(d.path)]; err != nil {
+		return nil, err
+	}
+	return append([]Entry(nil), d.f.dirs[lc(d.path)]...), nil
+}
+
+func (d *fakeFolder) Child(name string) (Folder, error) {
+	p := filepath.Join(d.path, name)
+	d.f.mu.Lock()
+	became := d.f.becameLink[lc(p)]
+	d.f.mu.Unlock()
+	if became {
+		return nil, errBecameLink
+	}
+	return d.f.open(p)
+}
+
+func (d *fakeFolder) Close() {
+	d.f.mu.Lock()
+	defer d.f.mu.Unlock()
+	if !d.closed {
+		d.closed = true
+		d.f.openNow--
+	}
 }
 
 func (f *fakeSource) OnlineOnly(file string) bool {
@@ -287,6 +339,110 @@ func TestListStopsWhenCancelled(t *testing.T) {
 	cancel()
 	if _, _, err := List(ctx, f, root, maxFiles); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err %v", err)
+	}
+}
+
+// A folder that was listed as a plain folder and is a link when it is opened is
+// skipped like any link: nothing below it is listed, and it is not unreadable.
+func TestListSkipsAFolderThatBecameALink(t *testing.T) {
+	f := newFake(nil)
+	f.addFile(root + `\a.txt`)
+	f.addFile(root + `\b\inside.txt`)
+	f.addFile(root + `\c\other.txt`)
+	f.becameLink[lc(root+`\b`)] = true
+	files, c, err := List(ctxBG, f, root, maxFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{root + `\a.txt`, root + `\c\other.txt`}; !reflect.DeepEqual(files, want) {
+		t.Fatalf("files %v, want %v", files, want)
+	}
+	if c.Unreadable != 0 || c.FirstErr != nil || c.Total != 2 {
+		t.Errorf("counts %+v", c)
+	}
+	for _, p := range f.openedDirs {
+		if strings.EqualFold(p, root+`\b`) {
+			t.Errorf("the folder that became a link was opened: %q", f.openedDirs)
+		}
+	}
+	if f.openNow != 0 {
+		t.Errorf("%d folders left open", f.openNow)
+	}
+}
+
+func TestListCountsAFolderThatCannotBeListedOnceItIsOpen(t *testing.T) {
+	f := newFake(nil)
+	f.addFile(root + `\ok\a.txt`)
+	f.addFile(root + `\bad\b.txt`)
+	f.listErr[lc(root+`\bad`)] = windows.ERROR_ACCESS_DENIED
+	files, c, err := List(ctxBG, f, root, maxFiles)
+	if err != nil || c.Unreadable != 1 || !errors.Is(c.FirstErr, windows.ERROR_ACCESS_DENIED) || len(files) != 1 {
+		t.Fatalf("files %v counts %+v err %v", files, c, err)
+	}
+	f.listErr[lc(root)] = windows.ERROR_ACCESS_DENIED
+	if _, _, err := List(ctxBG, f, root, maxFiles); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Fatalf("an unlistable root gave %v", err)
+	}
+	if f.openNow != 0 {
+		t.Errorf("%d folders left open", f.openNow)
+	}
+}
+
+// Every folder List opened is closed again, however it returns.
+func TestListClosesEveryFolder(t *testing.T) {
+	tree := func() *fakeSource {
+		f := newFake(nil)
+		for i := 0; i < 6; i++ {
+			f.addFile(fmt.Sprintf(`%s\d%d\sub\f.txt`, root, i))
+			f.addFile(fmt.Sprintf(`%s\d%d\g.txt`, root, i))
+		}
+		f.addFile(root + `\top.txt`)
+		return f
+	}
+	f := tree()
+	if _, _, err := List(ctxBG, f, root, maxFiles); err != nil || f.openNow != 0 || len(f.openedDirs) < 13 {
+		t.Fatalf("normal end: err %v, %d open, %d opened", err, f.openNow, len(f.openedDirs))
+	}
+	f = tree()
+	if _, c, err := List(ctxBG, f, root, 3); err != nil || !c.Capped || f.openNow != 0 {
+		t.Fatalf("limit: err %v capped %v, %d left open", err, c.Capped, f.openNow)
+	}
+	// The limit is reached in a level that has folders open for the next one.
+	f = tree()
+	if _, c, err := List(ctxBG, f, root, 8); err != nil || !c.Capped || f.openNow != 0 {
+		t.Fatalf("limit below the top: err %v capped %v, %d left open", err, c.Capped, f.openNow)
+	}
+	// The context ends while the folders of a level are open.
+	f = tree()
+	ctx, cancel := context.WithCancel(ctxBG)
+	f.onEntries = func(path string) {
+		if strings.HasSuffix(path, `d2`) {
+			cancel()
+		}
+	}
+	if _, _, err := List(ctx, f, root, maxFiles); !errors.Is(err, context.Canceled) || f.openNow != 0 {
+		t.Fatalf("cancel: err %v, %d left open", err, f.openNow)
+	}
+	// A root that cannot be listed.
+	f = tree()
+	f.listErr[lc(root)] = windows.ERROR_ACCESS_DENIED
+	if _, _, err := List(ctxBG, f, root, maxFiles); err == nil || f.openNow != 0 {
+		t.Fatalf("root: err %v, %d left open", err, f.openNow)
+	}
+}
+
+// The hook between the levels is called with each level's number.
+func TestListCallsAfterLevelForEachLevel(t *testing.T) {
+	f := newFake(nil)
+	f.addFile(root + `\a\b\c.txt`)
+	var got []int
+	afterLevel = func(l int) { got = append(got, l) }
+	t.Cleanup(func() { afterLevel = nil })
+	if _, _, err := List(ctxBG, f, root, maxFiles); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, []int{0, 1, 2}) {
+		t.Errorf("levels %v", got)
 	}
 }
 

@@ -78,44 +78,71 @@ func isNetworkPath(p string) bool {
 	return false
 }
 
-// ReadDir lists a folder with the attributes that come with each name, so that
-// no file has to be opened. A name is a link only when its reparse tag says
-// symlink or junction: other tags, such as those of cloud files, are ordinary
-// files and folders.
-func (s *winSource) ReadDir(dir string) ([]Entry, error) {
-	pattern, err := windows.UTF16PtrFromString(strings.TrimRight(extended(dir), `\`) + `\*`)
+// winFolder is a folder opened by handles. It owns one handle.
+type winFolder struct{ n *winNode }
+
+// OpenFolder opens path for listing. It is walked from its drive, each part
+// relative to the one before and none followed. A link on the way is
+// errBecameLink, and a part that is online-only is errBecameOnlineOnly: it is
+// looked up and not opened. Only the folder itself stays open.
+func (s *winSource) OpenFolder(path string) (Folder, error) {
+	rootText, parts, ok := splitRoot(path)
+	if !ok {
+		return nil, fmt.Errorf("not an absolute path: %s", path)
+	}
+	cur, err := winLinks{}.root(rootText)
 	if err != nil {
 		return nil, err
 	}
-	var d windows.Win32finddata
-	h, err := windows.FindFirstFile(pattern, &d)
-	if err != nil {
-		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
-			return nil, nil
+	for _, part := range parts {
+		next, err := cur.(*winNode).child(part)
+		cur.close()
+		if err != nil {
+			return nil, err
 		}
-		return nil, err
-	}
-	defer windows.FindClose(h)
-	var out []Entry
-	for {
-		name := windows.UTF16ToString(d.FileName[:])
-		if name != "." && name != ".." {
-			a := d.FileAttributes
-			out = append(out, Entry{
-				Name:       name,
-				Dir:        a&windows.FILE_ATTRIBUTE_DIRECTORY != 0,
-				Link:       a&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 && (d.Reserved0 == windows.IO_REPARSE_TAG_SYMLINK || d.Reserved0 == windows.IO_REPARSE_TAG_MOUNT_POINT),
-				OnlineOnly: a&onlineOnlyAttrs != 0,
-			})
-		}
-		if err := windows.FindNextFile(h, &d); err != nil {
-			if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
-				return out, nil
-			}
-			return out, err
+		cur = next
+		if err := cur.(*winNode).notFolderError(); err != nil {
+			cur.close()
+			return nil, err
 		}
 	}
+	return &winFolder{n: cur.(*winNode)}, nil
 }
+
+// Entries lists the folder through its own handle. A name is a link only when
+// its reparse tag says it points elsewhere: other tags, such as those of cloud
+// files, are ordinary files and folders.
+func (d *winFolder) Entries() ([]Entry, error) {
+	list, err := d.n.h.List()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Entry, 0, len(list))
+	for _, e := range list {
+		out = append(out, Entry{
+			Name:       e.Name,
+			Dir:        e.IsDir(),
+			Link:       e.IsLink(),
+			OnlineOnly: e.Attributes&onlineOnlyAttrs != 0,
+		})
+	}
+	return out, nil
+}
+
+func (d *winFolder) Child(name string) (Folder, error) {
+	c, err := d.n.child(name)
+	if err != nil {
+		return nil, err
+	}
+	n := c.(*winNode)
+	if err := n.notFolderError(); err != nil {
+		n.close()
+		return nil, err
+	}
+	return &winFolder{n: n}, nil
+}
+
+func (d *winFolder) Close() { d.n.close() }
 
 // attributes reads the attributes of path without opening it.
 func attributes(path string) (uint32, error) {

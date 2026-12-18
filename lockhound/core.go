@@ -54,9 +54,30 @@ type Processes interface {
 	CanTerminate(pid uint32) error
 }
 
+// Folder is an open folder that was reached without following a link. Nothing
+// is opened again by its name: its entries are read through its own handle, and
+// a subfolder is opened relative to it.
+type Folder interface {
+	Entries() ([]Entry, error)
+	// Child opens a subfolder relative to this one. errBecameLink when it is a
+	// link now, errBecameOnlineOnly when it is not on this PC now.
+	Child(name string) (Folder, error)
+	Close()
+}
+
+// errBecameLink says a folder was a plain folder when its parent was listed and
+// is a link when it is opened. It is skipped like any link.
+var errBecameLink = errors.New("a folder in the path became a link")
+
+// errBecameOnlineOnly says the same of a folder that is now online-only. It is
+// not opened.
+var errBecameOnlineOnly = errors.New("a folder became online-only")
+
 // Source reaches the machine. Tests use fakes.
 type Source interface {
-	ReadDir(dir string) ([]Entry, error)
+	// OpenFolder opens a folder for listing. path has no link in it: it is walked
+	// from its drive without following, and a link found now is errBecameLink.
+	OpenFolder(path string) (Folder, error)
 	OnlineOnly(file string) bool
 	Holders(files []string) ([]locks.Holder, error)
 	Processes() (Processes, error)

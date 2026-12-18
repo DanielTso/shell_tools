@@ -87,24 +87,55 @@ type Event struct {
 	Err   error
 }
 
+// afterLevel is for tests: List calls it after the folders of each level are
+// listed and before their subfolders are opened, with the level's number from 0.
+var afterLevel func(level int)
+
+// openFolder is a folder that List holds open, with the names of the subfolders
+// its listing gave.
+type openFolder struct {
+	f    Folder
+	path string
+	subs []string
+}
+
 // List names the files below root, level by level so that shallow files come
 // first. It skips links, so a loop of junctions ends. It skips online-only files
 // and folders and counts them, and counts folders it cannot read. Every file
 // seen counts towards limit, online-only ones too; at the limit it stops and
 // sets Capped. It returns an error only when root itself cannot be read.
+//
+// Every folder is opened relative to the folder it was listed in, and listed
+// through its own handle, so a folder that is swapped for a link after its
+// parent was listed is found out when it is opened and is skipped. The folders
+// of one level are held open until their subfolders are opened, and every folder
+// is closed again before List returns.
 func List(ctx context.Context, src Source, root string, limit int) (files []string, c Counts, err error) {
-	level := []string{root}
+	rootFolder, err := src.OpenFolder(root)
+	if err != nil {
+		return nil, c, err
+	}
+	level := []*openFolder{{f: rootFolder, path: root}}
+	var next []*openFolder
+	defer func() { // every path out of here lets go of what is still open
+		for _, group := range [][]*openFolder{level, next} {
+			for _, d := range group {
+				if d.f != nil {
+					d.f.Close()
+				}
+			}
+		}
+	}()
 	seen := 0
-	for first := true; len(level) > 0; first = false {
-		var next []string
-		for _, dir := range level {
+	for lvl := 0; len(level) > 0; lvl++ {
+		for _, d := range level {
 			if err := ctx.Err(); err != nil {
 				c.Total = len(files)
 				return files, c, err
 			}
-			entries, rerr := src.ReadDir(dir)
+			entries, rerr := d.f.Entries()
 			if rerr != nil {
-				if first {
+				if lvl == 0 {
 					return nil, c, rerr
 				}
 				c.Unreadable++
@@ -117,12 +148,11 @@ func List(ctx context.Context, src Source, root string, limit int) (files []stri
 				if e.Link {
 					continue
 				}
-				p := filepath.Join(dir, e.Name)
 				if e.Dir {
 					if e.OnlineOnly {
 						c.OnlineOnly++
 					} else {
-						next = append(next, p)
+						d.subs = append(d.subs, e.Name)
 					}
 					continue
 				}
@@ -136,10 +166,38 @@ func List(ctx context.Context, src Source, root string, limit int) (files []stri
 					c.OnlineOnly++
 					continue
 				}
-				files = append(files, p)
+				files = append(files, filepath.Join(d.path, e.Name))
 			}
 		}
-		level = next
+		if afterLevel != nil {
+			afterLevel(lvl)
+		}
+		next = next[:0:0]
+		for _, d := range level {
+			for _, name := range d.subs {
+				if err := ctx.Err(); err != nil {
+					c.Total = len(files)
+					return files, c, err
+				}
+				child, cerr := d.f.Child(name)
+				switch {
+				case errors.Is(cerr, errBecameLink):
+					// Skipped like a link seen in the listing: nothing is counted.
+				case errors.Is(cerr, errBecameOnlineOnly):
+					c.OnlineOnly++
+				case cerr != nil:
+					c.Unreadable++
+					if c.FirstErr == nil {
+						c.FirstErr = cerr
+					}
+				default:
+					next = append(next, &openFolder{f: child, path: filepath.Join(d.path, name)})
+				}
+			}
+			d.f.Close()
+			d.f = nil
+		}
+		level, next = next, nil
 	}
 	c.Total = len(files)
 	return files, c, nil

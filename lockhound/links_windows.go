@@ -355,6 +355,20 @@ func (n *winNode) truePath() (string, bool) {
 	return p, err == nil && p != ""
 }
 
+// notFolderError says why n cannot be listed as a folder, or is nil when it can:
+// it is a link, it is online-only, or it is not a folder.
+func (n *winNode) notFolderError() error {
+	switch {
+	case nolink.IsLink(n.attrs, n.tag):
+		return errBecameLink
+	case n.attrs&onlineOnlyAttrs != 0:
+		return errBecameOnlineOnly
+	case n.attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0:
+		return fmt.Errorf("%s is not a folder", n.path)
+	}
+	return nil
+}
+
 func (n *winNode) close() {
 	if n.h != nil {
 		n.h.Close()

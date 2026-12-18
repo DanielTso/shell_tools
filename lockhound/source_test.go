@@ -49,12 +49,18 @@ func names(es []Entry) map[string]Entry {
 	return out
 }
 
-func TestLiveReadDirSeesJunctionAsLink(t *testing.T) {
+func TestLiveEntriesSeeAJunctionAsALink(t *testing.T) {
 	root := tempRoot(t)
 	writeFile(t, filepath.Join(root, "real", "a.txt"))
 	writeFile(t, filepath.Join(root, "plain.txt"))
 	mkJunction(t, filepath.Join(root, "link"), filepath.Join(root, "real"))
-	es, err := newWinSource().ReadDir(root)
+	src := newWinSource()
+	dir, err := src.OpenFolder(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	es, err := dir.Entries()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,11 +77,112 @@ func TestLiveReadDirSeesJunctionAsLink(t *testing.T) {
 	if e := got["plain.txt"]; e.Link || e.Dir || e.OnlineOnly {
 		t.Errorf("file %+v", e)
 	}
-	if _, err := newWinSource().ReadDir(filepath.Join(root, "missing")); err == nil {
-		t.Error("a missing folder was listed")
+	if _, err := src.OpenFolder(filepath.Join(root, "missing")); err == nil {
+		t.Error("a missing folder was opened")
 	}
-	if es, err := newWinSource().ReadDir(filepath.Join(root, "real")); err != nil || len(es) != 1 {
+	real, err := dir.Child("real")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer real.Close()
+	if es, err := real.Entries(); err != nil || len(es) != 1 {
 		t.Errorf("real: %v %v", es, err)
+	}
+	// A junction is not entered, and says so.
+	if f, err := dir.Child("link"); !errors.Is(err, errBecameLink) {
+		if f != nil {
+			f.Close()
+		}
+		t.Errorf("a junction opened as a folder: %v", err)
+	}
+	// Neither is a folder that is not a folder, or that is not there.
+	if f, err := dir.Child("plain.txt"); err == nil {
+		f.Close()
+		t.Error("a file opened as a folder")
+	}
+	if f, err := dir.Child("missing"); err == nil {
+		f.Close()
+		t.Error("a missing name opened")
+	}
+	// A path with a junction in it is a folder that became a link.
+	if f, err := src.OpenFolder(filepath.Join(root, "link")); !errors.Is(err, errBecameLink) {
+		if f != nil {
+			f.Close()
+		}
+		t.Errorf("OpenFolder through a junction: %v", err)
+	}
+}
+
+// Between the listing of a folder and the opening of what is in it, a subfolder
+// is swapped for a junction to a folder outside. It is not entered.
+func TestLiveListDoesNotEnterASwappedJunction(t *testing.T) {
+	base := tempRoot(t)
+	target := filepath.Join(base, "target")
+	writeFile(t, filepath.Join(target, "a", "b", "inside.txt"))
+	writeFile(t, filepath.Join(target, "a", "top.txt"))
+	outside := filepath.Join(base, "outside")
+	writeFile(t, filepath.Join(outside, "secret.txt"))
+
+	swapped := false
+	afterLevel = func(level int) {
+		if level != 1 || swapped { // level 1 is the folder "a": its listing has been read, "b" is not opened yet
+			return
+		}
+		swapped = true
+		if err := os.Rename(filepath.Join(target, "a", "b"), filepath.Join(target, "a", "b-moved")); err != nil {
+			t.Error(err)
+			return
+		}
+		mkJunction(t, filepath.Join(target, "a", "b"), outside)
+	}
+	t.Cleanup(func() { afterLevel = nil })
+
+	files, c, err := List(ctxBG, newWinSource(), target, maxFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !swapped {
+		t.Fatal("the hook did not run at level 1")
+	}
+	for _, f := range files {
+		if strings.HasSuffix(f, "secret.txt") || strings.HasSuffix(f, "inside.txt") {
+			t.Errorf("a file below the swapped folder was listed: %q", files)
+		}
+	}
+	if len(files) != 1 || !strings.HasSuffix(files[0], "top.txt") {
+		t.Errorf("files %q", files)
+	}
+	if c.Unreadable != 0 {
+		t.Errorf("counts %+v: a folder that became a link is not unreadable", c)
+	}
+}
+
+// No handle outlives a scan or a recheck: the folder can be renamed and removed.
+func TestLiveScanLeavesTheFolderFree(t *testing.T) {
+	base := tempRoot(t)
+	dir := filepath.Join(base, "target")
+	for _, p := range []string{"a.txt", `s\b.txt`, `s\t\c.txt`, `u\d.txt`} {
+		writeFile(t, filepath.Join(dir, p))
+	}
+	tgt, err := ResolveTarget(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := newWinSource()
+	evs := runScanWith(t, ctxBG, src, tgt, liveEnv())
+	if last := evs[len(evs)-1]; !last.Done || last.Err != nil || last.Checked != 4 {
+		t.Fatalf("last %+v", last)
+	}
+	if _, err := DoRecheck(ctxBG, src, tgt, liveEnv(), nil); err != nil {
+		t.Fatal(err)
+	}
+	src.Canonical(dir)
+	moved := filepath.Join(base, "moved")
+	if err := os.Rename(dir, moved); err != nil {
+		t.Fatalf("the folder cannot be renamed after a scan: %v", err)
+	}
+	if err := os.RemoveAll(moved); err != nil {
+		t.Fatalf("the folder cannot be removed after a scan: %v", err)
 	}
 }
 
