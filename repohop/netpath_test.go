@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -453,14 +452,6 @@ func TestTooManySubmodulesAreNotChecked(t *testing.T) {
 	if _, err := testSource(t).State(context.Background(), repo); err == nil || !strings.Contains(err.Error(), "submodules") {
 		t.Errorf("error %v", err)
 	}
-}
-
-func mkJunction(t *testing.T, link, target string) {
-	t.Helper()
-	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
-		t.Fatalf("cannot make a junction: %v %s", err, out)
-	}
-	t.Cleanup(func() { os.Remove(link) }) // the junction itself, never what it points to
 }
 
 func TestReachesNetworkThroughLinks(t *testing.T) {

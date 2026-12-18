@@ -33,6 +33,10 @@ func TestMain(m *testing.M) {
 		helperRecordEnv()
 	case "exit3": // stands in for leaving the screen with nothing chosen
 		os.Exit(3)
+	case "cwd":
+		wd, _ := os.Getwd()
+		os.WriteFile(os.Getenv("REPOHOP_TEST_OUT"), []byte(wd), 0o600)
+		os.Exit(0)
 	}
 
 	empty, err := os.CreateTemp("", "repohop-gitconfig-*")
@@ -197,4 +201,23 @@ func tempDir(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return d
+}
+
+// mkJunction makes a junction at link that points to target. It needs no
+// privilege. The cleanup removes the junction itself, never what it points to.
+func mkJunction(t *testing.T, link, target string) {
+	t.Helper()
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+		t.Fatalf("cannot make a junction: %v %s", err, out)
+	}
+	t.Cleanup(func() { os.Remove(link) })
+}
+
+// mkSymlink makes a symbolic link, or skips the test where Windows refuses to.
+func mkSymlink(t *testing.T, link, target string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip("this machine cannot create symbolic links")
+	}
+	t.Cleanup(func() { os.Remove(link) })
 }
