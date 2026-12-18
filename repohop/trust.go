@@ -697,7 +697,7 @@ func checkWorkFolder(ctx context.Context, fs repoFS, p *gitPlace) (note string, 
 			if i := strings.LastIndex(rel, `\`); i >= 0 {
 				dir = p.Repo + `\` + rel[:i]
 			}
-			if err := checkNestedGit(fs, p.Repo, dir); err != nil {
+			if err := nestedGit(fs, p.Repo, dir, p.files); err != nil {
 				return stop(err)
 			}
 			return false
@@ -767,7 +767,20 @@ func checkWorkFolder(ctx context.Context, fs repoFS, p *gitPlace) (note string, 
 // its gitdir line, and when it finds a .git folder it probes HEAD, objects and
 // refs, and a commondir. Something missing or incomplete is fine, because git
 // then takes the folder for an ordinary one.
-func checkNestedGit(fs repoFS, repo, dir string) error {
+func checkNestedGit(fs repoFS, repo, dir string) error { return nestedGit(fs, repo, dir, nil) }
+
+// nestedGit is checkNestedGit that also keeps a fingerprint of the .git file and of
+// commondir in files (rule 8), when it is not nil, so that rule 19 notices a swap.
+func nestedGit(fs repoFS, repo, dir string, files map[string]string) error {
+	keep := func(path string, data []byte, err error) {
+		switch {
+		case files == nil:
+		case err == nil:
+			files[path] = fingerprint(data)
+		case errors.Is(err, errAbsent):
+			files[path] = absent
+		}
+	}
 	dotGit := dir + `\.git`
 	info, err := fs.Look(dotGit)
 	if err != nil {
@@ -781,6 +794,7 @@ func checkNestedGit(fs repoFS, repo, dir string) error {
 		return refuse(reasonLink, linkSentence, cutText(showPath(repo, dotGit)))
 	case kindFile:
 		data, err := fs.Read(dotGit, smallFileLimit)
+		keep(dotGit, data, err)
 		switch {
 		case errors.Is(err, errAbsent):
 			return nil
@@ -813,6 +827,7 @@ func checkNestedGit(fs repoFS, repo, dir string) error {
 	}
 	commondir := nested + `\commondir`
 	data, err := fs.Read(commondir, smallFileLimit)
+	keep(commondir, data, err)
 	switch {
 	case errors.Is(err, errAbsent), errors.Is(err, errNotFile):
 		return nil
@@ -964,7 +979,7 @@ func checkTrackedPaths(ctx context.Context, fs repoFS, p *gitPlace, es []indexEn
 				case kindLink:
 					return refuse(reasonLink, linkSentence, cutText(showPath(p.Repo, dir)))
 				case kindFolder:
-					if err := checkNestedGit(fs, p.Repo, dir); err != nil {
+					if err := nestedGit(fs, p.Repo, dir, p.files); err != nil {
 						return err
 					}
 				}
