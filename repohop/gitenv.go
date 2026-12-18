@@ -26,10 +26,6 @@ func parseSettings(out []byte) []setting {
 	return all
 }
 
-// isUser reports whether a setting comes from the user's own files, which are
-// trusted. Every other scope (local, worktree, command) comes from the repo.
-func (s setting) isUser() bool { return s.Scope == "system" || s.Scope == "global" }
-
 // splitKey splits section.subsection.variable at the first and last dot.
 func splitKey(key string) (section, sub, variable string, ok bool) {
 	first, last := strings.Index(key, "."), strings.LastIndex(key, ".")
@@ -230,7 +226,7 @@ func overrides(all []setting) []setting {
 // lastUserValue finds the last system or global setting that match accepts.
 func lastUserValue(all []setting, match func(setting) bool) (string, bool) {
 	for i := len(all) - 1; i >= 0; i-- {
-		if all[i].isUser() && match(all[i]) {
+		if (all[i].Scope == "system" || all[i].Scope == "global") && match(all[i]) {
 			return all[i].Value, true
 		}
 	}
@@ -408,32 +404,6 @@ func fetchAllowed(s setting, remotes map[string]bool) (reason string, ok bool) {
 
 // diffDriverFetch are the diff.<driver>.* settings that a fetch may meet.
 var diffDriverFetch = setOf("xfuncname", "funcname", "binary", "wordregex", "cachetextconv", "algorithm")
-
-// isNetworkPath reports whether a path or url is a network share: \\host,
-// //host, or the same behind file:. Reaching one would make Windows contact that
-// host, and send it the user's login.
-func isNetworkPath(v string) bool {
-	v = strings.ReplaceAll(strings.TrimSpace(v), `\`, "/")
-	if rest, ok := cutPrefixFold(v, "file:"); ok {
-		if after, ok := strings.CutPrefix(rest, "//"); ok {
-			host, path, _ := strings.Cut(after, "/")
-			if host != "" && !strings.EqualFold(host, "localhost") {
-				return true
-			}
-			v = "/" + path
-		} else {
-			v = rest
-		}
-	}
-	return strings.HasPrefix(v, "//")
-}
-
-func cutPrefixFold(s, prefix string) (string, bool) {
-	if len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix) {
-		return s[len(prefix):], true
-	}
-	return s, false
-}
 
 // localEnvVars is what `git rev-parse --local-env-vars` lists. It is written out
 // so that no program has to be run to find it.

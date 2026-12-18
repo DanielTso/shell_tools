@@ -492,6 +492,9 @@ func checkGitData(ctx context.Context, fs repoFS, folder string) (*gitPlace, err
 // checkBeforeGit is everything that must hold before any git command runs in a
 // repo: rules 1 to 6, then rule 7.
 func checkBeforeGit(ctx context.Context, fs repoFS, repo string) (*gitPlace, error) {
+	if err := checkRepoFolderName(repo); err != nil {
+		return nil, err
+	}
 	p, err := checkGitData(ctx, fs, repo)
 	if err != nil {
 		return nil, err
@@ -596,6 +599,10 @@ func checkIndexNames(es []indexEntry) error {
 	}
 	return nil
 }
+
+// maxSubmodules is how many submodules of one repo are checked. More are refused,
+// because they could not all be checked. It is a variable so that tests can lower it.
+var maxSubmodules = 2000
 
 // checkSubmoduleFolders is rule 15: every submodule that is checked out gets
 // rules 1 to 6 for its own folder, because status opens it and follows its .git
@@ -847,4 +854,22 @@ func linkLeadsOut(repo, linkPath string, e entryInfo) (out bool, err error) {
 		return false, nil
 	}
 	return !isInside(target, repo), nil
+}
+
+// checkRepoFolderName refuses a repo whose path has a part that ends in a dot
+// or a space, or names a device. The no-link walk opens such a name as written,
+// but git and the search for repos follow the Windows rules, which drop the dot
+// or the space and land in another folder. A check of one folder and a run in
+// another is what this must never allow, so nothing is opened for such a repo.
+func checkRepoFolderName(repo string) error {
+	rest := repo
+	if len(rest) >= 3 && rest[1] == ':' {
+		rest = rest[3:]
+	}
+	for _, part := range strings.Split(rest, `\`) {
+		if part != "" && (endsInDotOrSpace(part) || isDeviceName(part)) {
+			return refuse(reasonPath, "%s names a path that is not a plain local path: %s", cutText(repo), cutText(part))
+		}
+	}
+	return nil
 }

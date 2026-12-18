@@ -14,9 +14,17 @@ import (
 	"time"
 )
 
+// testSource is a real git source whose only root is the folder that tests make
+// their repos in, so that a repo is reached from a root, as it is in use.
 func testSource(t *testing.T) *gitSource {
 	t.Helper()
-	g, err := newGitSource(DefaultConfig())
+	temp, err := filepath.EvalSymlinks(os.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.Roots = []string{temp}
+	g, err := newGitSource(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +248,8 @@ func TestStateBrokenGitFolder(t *testing.T) {
 	if err == nil {
 		t.Fatalf("the outer repo's state was shown for the inner folder: %+v", st)
 	}
-	if !strings.Contains(err.Error(), "not a git repository") {
+	var nc notCheckedError
+	if !errors.As(err, &nc) || nc.Reason != reasonGitFolder { // version 2: refused by Go, git is not asked
 		t.Errorf("error %q", err)
 	}
 }
@@ -363,8 +372,19 @@ func TestFetchRefusals(t *testing.T) {
 			marker := filepath.Join(tempDir(t), "marker")
 			gitT(t, work, "config", "--local", key, `echo ran > "`+filepath.ToSlash(marker)+`"`)
 			err := g.Fetch(context.Background(), work)
+			// refused by the fetch list, or earlier by the read list (core.gitProxy is not on it)
 			var op repoSettingsError
-			if !errors.As(err, &op) || len(op.Keys) != 1 || !strings.EqualFold(op.Keys[0], key) {
+			var nc notCheckedError
+			switch {
+			case errors.As(err, &op):
+				if len(op.Keys) != 1 || !strings.EqualFold(op.Keys[0], key) {
+					t.Fatalf("error %v", err)
+				}
+			case errors.As(err, &nc):
+				if nc.Reason != reasonSettings || !strings.Contains(strings.ToLower(nc.Text), strings.ToLower(key)) {
+					t.Fatalf("error %v", err)
+				}
+			default:
 				t.Fatalf("error %v", err)
 			}
 			if _, serr := os.Stat(marker); serr == nil {
@@ -496,8 +516,22 @@ func TestScanRunsNoRepoPrograms(t *testing.T) {
 			t.Logf("State(%s): %v", dir, err) // an error is allowed here; a program running is not
 		}
 	}
+	// version 2 refuses this repo (a core.fsmonitor that is a shell command is not a plain path,
+	// and hook.* is not on the read list)
+	if _, err := g.State(context.Background(), repo); err == nil {
+		t.Error("a repo with core.fsmonitor set to a shell command was read")
+	} else {
+		notChecked(t, err, reasonSettings)
+	}
 	if got := mk.found(); len(got) != 0 {
 		t.Fatalf("programs from the repo ran during a scan: %v", got)
+	}
+	// Even with the settings check out of the way, git cannot start any of them: the one-process job.
+	for _, dir := range []string{repo, subDir} {
+		g.git(context.Background(), dir, overrides(nil), true, "status", "--porcelain")
+	}
+	if got := mk.found(); len(got) != 0 {
+		t.Fatalf("programs from the repo ran under the one-process limit: %v", got)
 	}
 
 	// Control: git on its own does run them, so this test can fail. The file

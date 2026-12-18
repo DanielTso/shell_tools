@@ -281,19 +281,6 @@ func TestUnsafeSettingsValues(t *testing.T) {
 	}
 }
 
-func TestIsNetworkPath(t *testing.T) {
-	for v, want := range map[string]bool{
-		`\\host\share`: true, `//host/share`: true, `\\?\UNC\h\s`: true, `file:////h/s`: true, `file://h/s`: true,
-		`file:\\h\s`: true, `  \\host\x`: true,
-		`C:\x`: false, `/x`: false, `x//y`: false, `file:///C:/x`: false, `file://localhost/x`: false,
-		`https://host/x`: false, ``: false, `file:`: false, `file:x//y`: false,
-	} {
-		if got := isNetworkPath(v); got != want {
-			t.Errorf("%q: %v", v, got)
-		}
-	}
-}
-
 func envMap(env []string) map[string]string {
 	m := map[string]string{}
 	for _, e := range env {
