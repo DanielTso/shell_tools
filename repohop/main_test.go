@@ -48,7 +48,8 @@ func TestJSONOutput(t *testing.T) {
 	}
 	// field order is the screen's
 	order := []string{"name", "path", "branch", "detached", "upstream", "sync", "ahead", "behind", "unpushed",
-		"changed", "untracked", "conflicts", "lastCommit", "lastFetch", "needsAttention", "error"}
+		"changed", "untracked", "conflicts", "lastCommit", "lastFetch", "needsAttention", "error",
+		"notChecked", "reason", "newFilesCounted", "note"}
 	first := string(raw[:bytes.Index(raw[1:], []byte("}"))+1])
 	last := -1
 	for _, k := range order {
@@ -67,7 +68,7 @@ func TestJSONOutput(t *testing.T) {
 		"branch": "main", "detached": false, "upstream": "origin/main", "sync": "diverged",
 		"ahead": 2.0, "behind": 1.0, "unpushed": 2.0, "changed": 3.0, "untracked": 1.0, "conflicts": 1.0,
 		"lastCommit": "2026-12-01T10:30:00Z", "lastFetch": "2026-12-16T08:00:00Z", "needsAttention": true, "error": "",
-		"path": `C:\dev\alpha`,
+		"path": `C:\dev\alpha`, "notChecked": false, "reason": "", "newFilesCounted": true, "note": "",
 	} {
 		if a1[k] != want {
 			t.Errorf("alpha.%s = %v (%T) want %v", k, a1[k], a1[k], want)
@@ -271,5 +272,71 @@ func TestNoAppdataIsRefused(t *testing.T) {
 	// and nothing relative was created in the current folder
 	if _, err := os.Stat(filepath.Join("repohop", "config.json")); err == nil {
 		t.Error("a relative config file was created")
+	}
+}
+
+func jsonRows(t *testing.T, src *fakeSource) (map[string]map[string]any, []byte) {
+	t.Helper()
+	a, out, errb := testApp(t, src, false)
+	if code := run(a, []string{"--json"}); code != cli.OK {
+		t.Fatalf("exit %d, stderr %q", code, errb)
+	}
+	raw := out.Bytes()
+	for _, b := range raw {
+		if b >= 0x80 {
+			t.Fatalf("output is not ASCII:\n%s", raw)
+		}
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		t.Fatalf("not json: %v\n%s", err, raw)
+	}
+	by := map[string]map[string]any{}
+	for _, r := range rows {
+		by[r["name"].(string)] = r
+	}
+	return by, raw
+}
+
+func TestJSONNotChecked(t *testing.T) {
+	src := newFake(repoAt(`C:\dev\locked`), repoAt(`C:\dev\broken`))
+	src.errs[`C:\dev\locked`] = notCheckedError{reasonSettings, "the repo's own settings include one that repohop does not know to be harmless: caf\u00e9.key"}
+	src.errs[`C:\dev\broken`] = errors.New("fatal")
+	by, raw := jsonRows(t, src)
+	l := by["locked"]
+	for k, want := range map[string]any{
+		"notChecked": true, "reason": "settings", "sync": "unknown", "newFilesCounted": false, "note": "", "needsAttention": true,
+	} {
+		if l[k] != want {
+			t.Errorf("locked.%s = %v want %v", k, l[k], want)
+		}
+	}
+	if !strings.Contains(l["error"].(string), "caf\u00e9.key") {
+		t.Errorf("locked.error = %v", l["error"])
+	}
+	if !strings.Contains(string(raw), `caf\u00e9.key`) {
+		t.Errorf("the accent is not escaped:\n%s", raw)
+	}
+	for _, k := range []string{"ahead", "behind", "unpushed", "changed", "untracked", "conflicts", "lastCommit", "lastFetch"} {
+		if v, ok := l[k]; !ok || v != nil {
+			t.Errorf("locked.%s = %v, want null", k, v)
+		}
+	}
+	b := by["broken"]
+	if b["notChecked"] != false || b["reason"] != "" || b["newFilesCounted"] != false || b["note"] != "" || b["error"] != "fatal" {
+		t.Errorf("broken: %v", b)
+	}
+}
+
+func TestJSONNewFilesNotCounted(t *testing.T) {
+	src := newFake(repoAt(`C:\dev\a`))
+	src.states[`C:\dev\a`] = State{Branch: "main", Commit: "abc1234", Changed: 2, NewFilesNote: "a link leads out of the repo"}
+	by, _ := jsonRows(t, src)
+	a := by["a"]
+	if v, ok := a["untracked"]; !ok || v != nil {
+		t.Errorf("untracked = %v, want null", v)
+	}
+	if a["changed"] != 2.0 || a["newFilesCounted"] != false || a["note"] != "a link leads out of the repo" || a["notChecked"] != false || a["reason"] != "" {
+		t.Errorf("a: %v", a)
 	}
 }

@@ -1359,3 +1359,111 @@ func TestTUIFetchAllSaysWhatItSkipped(t *testing.T) {
 		t.Errorf("status %q", m.status)
 	}
 }
+
+func TestNotCheckedRow(t *testing.T) {
+	src := threeRepos()
+	const sentence = "the repo's own settings include one that repohop does not know to be harmless: diff.orderfile"
+	src.errs[`C:\dev\beta`] = notCheckedError{reasonSettings, sentence}
+	m := loaded(t, src)
+	v := m.View().Content
+	if !strings.Contains(v, "1 not checked") {
+		t.Errorf("header lacks 1 not checked:\n%s", v)
+	}
+	if !strings.Contains(v, "not checked ") && !strings.Contains(v, "not checked\n") {
+		t.Errorf("SYNC lacks not checked:\n%s", v)
+	}
+	if got := m.notChecked(); got != 1 {
+		t.Errorf("notChecked %d", got)
+	}
+	// alpha needs attention too, and beta counts
+	if !strings.Contains(v, "2 need attention") {
+		t.Errorf("header lacks 2 need attention:\n%s", v)
+	}
+	var beta Row
+	for _, r := range m.rows {
+		if r.Label == "beta" {
+			beta = r
+		}
+	}
+	if d := m.detail(beta); d != "Not checked: "+sentence {
+		t.Errorf("detail %q", d)
+	}
+	// moving to it still works
+	for m.rows[m.sel].Label != "beta" {
+		m, _ = send(t, m, press("down"))
+	}
+	m, c := send(t, m, press("enter"))
+	if !quits(c) || m.choice != `C:\dev\beta` {
+		t.Fatalf("choice %q", m.choice)
+	}
+}
+
+func TestGitErrorRowIsNotNotCheckedInTheScreen(t *testing.T) {
+	src := threeRepos()
+	src.errs[`C:\dev\beta`] = errors.New("fatal: bad")
+	m := loaded(t, src)
+	v := m.View().Content
+	if strings.Contains(v, "not checked") {
+		t.Errorf("a git error shows as not checked:\n%s", v)
+	}
+	if !strings.Contains(v, "git error") {
+		t.Errorf("view lacks git error:\n%s", v)
+	}
+	if m.notChecked() != 0 {
+		t.Errorf("notChecked %d", m.notChecked())
+	}
+	for _, r := range m.rows {
+		if r.Label == "beta" && m.detail(r) != "Could not read: fatal: bad" {
+			t.Errorf("detail %q", m.detail(r))
+		}
+	}
+}
+
+func TestNewFilesNotCountedRow(t *testing.T) {
+	src := threeRepos()
+	a := src.states[`C:\dev\alpha`]
+	a.NewFilesNote = "a link leads out of the repo"
+	a.LastFetch = fixedNow.Add(-5 * time.Minute)
+	src.states[`C:\dev\alpha`] = a
+	b := src.states[`C:\dev\beta`]
+	b.NewFilesNote = "a link leads out of the repo"
+	src.states[`C:\dev\beta`] = b
+	m := loaded(t, src)
+	v := m.View().Content
+	for _, want := range []string{"4 files*", "clean*"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("view lacks %q:\n%s", want, v)
+		}
+	}
+	// gamma has no note and shows plain clean
+	for _, r := range m.rows {
+		switch r.Label {
+		case "gamma":
+			if r.ChangesText() != "clean" || strings.HasPrefix(m.detail(r), "* ") {
+				t.Errorf("gamma: %q %q", r.ChangesText(), m.detail(r))
+			}
+		case "beta":
+			if r.NeedsAttention() {
+				t.Error("a note alone must not need attention")
+			}
+			if d := m.detail(r); d != "* New files were not counted: a link leads out of the repo  no fetch recorded" {
+				t.Errorf("beta detail %q", d)
+			}
+		case "alpha":
+			if d := m.detail(r); d != "* New files were not counted: a link leads out of the repo  fetched 5 minutes ago" {
+				t.Errorf("alpha detail %q", d)
+			}
+		}
+	}
+	if m.notChecked() != 0 {
+		t.Errorf("notChecked %d", m.notChecked())
+	}
+}
+
+func TestHelpExplainsTheStar(t *testing.T) {
+	m := loaded(t, threeRepos())
+	text := strings.Join(m.helpLines(100), "\n")
+	if !strings.Contains(text, "* new files were not counted, see the line under the list") {
+		t.Errorf("help lacks the star line:\n%s", text)
+	}
+}
