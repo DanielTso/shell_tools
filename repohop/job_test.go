@@ -344,3 +344,32 @@ func TestFindGitSaysWhenNothingWorks(t *testing.T) {
 		t.Errorf("a script: %v", err)
 	}
 }
+
+func TestFindGitSkipsACandidateThatIsNotOnADrive(t *testing.T) {
+	dir := tempDir(t)
+	exe := filepath.Join(dir, "git.exe")
+	copyFile(t, os.Args[0], exe)
+	t.Setenv("REPOHOP_TEST_MODE", "execpath")
+	for _, execPath := range []string{"/usr/lib/git-core", `\usr\lib\git-core`, `//h/s/libexec/git-core`, `lib/git-core`} {
+		t.Setenv("REPOHOP_TEST_EXECPATH", execPath)
+		_, err := findGit(context.Background(), func(string) (string, error) { return exe, nil })
+		if err == nil || !strings.Contains(err.Error(), "cannot be run safely") {
+			t.Fatalf("%s: error %v", execPath, err)
+		}
+		if strings.Contains(strings.ToLower(err.Error()), `bin\git.exe`) {
+			t.Errorf("%s: a candidate that is not on a drive was tried: %v", execPath, err)
+		}
+	}
+	// a candidate on a drive is tried, and named when it is not there
+	t.Setenv("REPOHOP_TEST_EXECPATH", filepath.Join(dir, "libexec", "git-core"))
+	_, err := findGit(context.Background(), func(string) (string, error) { return exe, nil })
+	if err == nil || !strings.Contains(err.Error(), filepath.Join(dir, "bin", "git.exe")) {
+		t.Errorf("a missing candidate on a drive: %v", err)
+	}
+	// no exec-path at all
+	t.Setenv("REPOHOP_TEST_EXECPATH", "")
+	_, err = findGit(context.Background(), func(string) (string, error) { return exe, nil })
+	if err == nil || !strings.Contains(err.Error(), "cannot be run safely") || strings.Contains(err.Error(), " and ") {
+		t.Errorf("no exec-path: %v", err)
+	}
+}

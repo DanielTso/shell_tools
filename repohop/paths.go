@@ -123,7 +123,7 @@ func plainPath(base, text string) (string, error) {
 				return bad() // above the drive
 			}
 			parts = parts[:len(parts)-1]
-		case endsInDotOrSpace(p):
+		case endsInDotOrSpace(p), isDeviceName(p):
 			return bad()
 		default:
 			parts = append(parts, p)
@@ -179,7 +179,7 @@ func indexNameOK(mode, name string) bool {
 		return false
 	}
 	for _, p := range strings.Split(name, "/") {
-		if p == "" || p == "." || p == ".." || endsInDotOrSpace(p) {
+		if p == "" || p == "." || p == ".." || endsInDotOrSpace(p) || isDeviceName(p) {
 			return false
 		}
 	}
@@ -246,4 +246,29 @@ func serverAddress(url string) bool {
 		}
 	}
 	return true
+}
+
+// isDeviceName reports whether a part of a path is a name that Windows takes for
+// a device: CON, PRN, AUX, NUL, CONIN$, CONOUT$, COM0 to COM9 and LPT0 to LPT9
+// (also with the superscript digits 1, 2 and 3), in any letter case, with any
+// extension, and with trailing dots and spaces. Opening such a name opens the
+// device, not a file.
+func isDeviceName(part string) bool {
+	base, _, _ := strings.Cut(part, ".")
+	u := strings.ToUpper(strings.TrimRight(base, " "))
+	switch u {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+		return true
+	}
+	if rest, ok := strings.CutPrefix(u, "COM"); ok {
+		return isDeviceDigit(rest)
+	}
+	if rest, ok := strings.CutPrefix(u, "LPT"); ok {
+		return isDeviceDigit(rest)
+	}
+	return false
+}
+
+func isDeviceDigit(s string) bool {
+	return len(s) == 1 && s[0] >= '0' && s[0] <= '9' || s == "\u00b9" || s == "\u00b2" || s == "\u00b3"
 }

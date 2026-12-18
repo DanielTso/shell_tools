@@ -207,7 +207,7 @@ func findGit(ctx context.Context, lookPath func(string) (string, error)) (string
 	candidate := ""
 	if out, ok := run(p, 2, "--exec-path"); ok {
 		execPath := strings.TrimRight(filepath.FromSlash(strings.TrimRight(out, "\r\n")), `\`)
-		if execPath != "" {
+		if onADrive(execPath) {
 			candidate = filepath.Clean(filepath.Join(execPath, "..", "..", "bin", "git.exe"))
 			if st, err := os.Stat(candidate); err == nil && st.Mode().IsRegular() && works(candidate) {
 				return candidate, nil
@@ -221,4 +221,12 @@ func findGit(ctx context.Context, lookPath func(string) (string, error)) (string
 		return "", errNoSafeGit(p)
 	}
 	return "", errNoSafeGit(p, candidate)
+}
+
+// onADrive reports whether a path starts with a drive letter, a colon and a
+// backslash. A path that git prints in the style of MSYS2 or Cygwin
+// (/usr/lib/git-core) would be taken on the current drive, which may be a
+// stick that somebody else made; a network path is not a drive.
+func onADrive(path string) bool {
+	return len(path) >= 3 && isLetterByte(path[0]) && path[1] == ':' && path[2] == '\\'
 }

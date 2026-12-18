@@ -148,3 +148,38 @@ func TestNotCheckedErrorText(t *testing.T) {
 		t.Errorf("cutText left control or invalid bytes: %q", got)
 	}
 }
+
+func TestWindowsDeviceNamesAreRefused(t *testing.T) {
+	bad := []string{"NUL", "nul", "COM1", "com9", "COM0", "LPT1.txt", "lpt0", "aux.c", "CON ", "CON.", "CONIN$", "conout$",
+		"COM\u00b9", "LPT\u00b2.txt", "COM\u00b3", "Prn.tar.gz", "PRN", "con.txt "}
+	for _, name := range bad {
+		if !isDeviceName(name) {
+			t.Errorf("%q is not seen as a device name", name)
+		}
+		// as a part of a path from a repo's file
+		if _, err := plainPath(`C:\r\.git`, `sub\`+name+`\x`); err == nil && !endsInDotOrSpace(name) {
+			t.Errorf("plainPath accepted %q", name)
+		}
+		if _, err := plainPath(`C:\r\.git`, `C:\a/`+name); err == nil && !endsInDotOrSpace(name) {
+			t.Errorf("plainPath accepted a drive path ending in %q", name)
+		}
+		if indexNameOK("100644", "a/"+name) || indexNameOK("100644", name) {
+			t.Errorf("indexNameOK accepted %q", name)
+		}
+	}
+	for _, name := range []string{"COM10", "console", "auxiliary", "com", "lpt", "nul-x", "xnul", "COM1x", "a.NUL", "LPT11", "CONIN", "readme"} {
+		if isDeviceName(name) {
+			t.Errorf("%q is taken for a device name", name)
+		}
+		if _, err := plainPath(`C:\r\.git`, `sub\`+name); err != nil {
+			t.Errorf("plainPath refused %q: %v", name, err)
+		}
+		if !indexNameOK("100644", "a/"+name) {
+			t.Errorf("indexNameOK refused %q", name)
+		}
+	}
+	// the folders that are already there are not judged: only what a repo's file names
+	if got, err := plainPath(`C:\r\NUL\.git`, `x`); err != nil || got != `C:\r\NUL\.git\x` {
+		t.Errorf("a base part was judged: %q %v", got, err)
+	}
+}

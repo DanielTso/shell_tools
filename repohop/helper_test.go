@@ -35,6 +35,14 @@ func TestMain(m *testing.M) {
 		helperRecordEnv()
 	case "exit3": // stands in for leaving the screen with nothing chosen
 		os.Exit(3)
+	case "execpath": // a git that answers --exec-path only, with the text in REPOHOP_TEST_EXECPATH
+		for _, a := range os.Args[1:] {
+			if a == "--exec-path" {
+				fmt.Println(os.Getenv("REPOHOP_TEST_EXECPATH"))
+				os.Exit(0)
+			}
+		}
+		os.Exit(3)
 	case "cwd":
 		wd, _ := os.Getwd()
 		os.WriteFile(os.Getenv("REPOHOP_TEST_OUT"), []byte(wd), 0o600)
