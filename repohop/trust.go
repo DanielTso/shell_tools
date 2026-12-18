@@ -74,12 +74,13 @@ type repoFS interface {
 
 // gitPlace is where a repo's git data is, and what was read to find out.
 type gitPlace struct {
-	Repo   string            // the row's folder
-	GitDir string            // rule 2
-	Common string            // rule 3; the same as GitDir for an ordinary repo
-	Legacy []string          // rule 24: files under remotes\ and branches\
-	files  map[string]string // rule 8: path -> SHA-256 in hex, or "absent"
-	index  indexStamp        // rule 19
+	Repo           string            // the row's folder
+	GitDir         string            // rule 2
+	Common         string            // rule 3; the same as GitDir for an ordinary repo
+	Legacy         []string          // rule 24: files under remotes\ and branches\
+	walkIncomplete bool              // the walk of the work folder stopped early (checkWorkFolder)
+	files          map[string]string // rule 8: path -> SHA-256 in hex, or "absent"
+	index          indexStamp        // rule 19
 }
 
 type indexStamp struct {
@@ -667,6 +668,11 @@ func checkWorkFolder(ctx context.Context, fs repoFS, p *gitPlace) (note string, 
 	var problem error
 	over := false
 	left := maxWorkEntries
+	// The folders the walk went into. A link to a folder is only fine when it leads into one of
+	// them: git follows a junction, and a .git folder is one the walk never enters.
+	entered := map[string]bool{strings.ToLower(p.Repo): true}
+	type folderLink struct{ rel, target string }
+	var links []folderLink
 	setNote := func(s string) {
 		if note == "" {
 			note = s
@@ -717,15 +723,31 @@ func checkWorkFolder(ctx context.Context, fs repoFS, p *gitPlace) (note string, 
 			}
 			if out {
 				setNote(cutText(rel) + " is a link that leads out of this repo")
+			} else if info.Dir {
+				if target, err := linkTarget(p.Repo, path, info); err == nil {
+					links = append(links, folderLink{rel, target})
+				}
 			}
 			return false
 		}
-		return e.Kind == kindFolder
+		if e.Kind == kindFolder {
+			entered[strings.ToLower(p.Repo+`\`+rel)] = true
+			return true
+		}
+		return false
 	})
+	if problem == nil {
+		for _, l := range links {
+			if !leadsIntoWalked(fs, p.Repo, l.target, entered) {
+				setNote(cutText(l.rel) + " is a link that leads out of this repo")
+			}
+		}
+	}
 	switch {
 	case problem != nil:
 		return "", problem
 	case over:
+		p.walkIncomplete = true
 		return note, nil
 	case ctx.Err() != nil:
 		return "", ctx.Err()
@@ -734,6 +756,7 @@ func checkWorkFolder(ctx context.Context, fs repoFS, p *gitPlace) (note string, 
 		if errors.As(werr, &onWay) {
 			return "", refuseFor(werr, p.Repo)
 		}
+		p.walkIncomplete = true
 		setNote(fmt.Sprintf("%s could not be read: %v", cutText(showPath(p.Repo, p.Repo)), werr))
 	}
 	return note, nil
@@ -826,29 +849,9 @@ func notLink(fs repoFS, repo, path string) error {
 // path (\??\X:\...) cannot be judged: \??\UNC\, \Device\, \??\Volume{ and
 // \GLOBAL??\ are all refused, and so is a target that could not be read.
 func linkLeadsOut(repo, linkPath string, e entryInfo) (out bool, err error) {
-	bad := func() (bool, error) {
-		return false, refuse(reasonLink, "%s is a link to a place that cannot be checked", cutText(showPath(repo, linkPath)))
-	}
-	if e.Target == "" {
-		return bad()
-	}
-	folder := linkPath
-	if i := strings.LastIndex(folder, `\`); i > 0 {
-		folder = folder[:i]
-	}
-	var target string
-	if e.Relative {
-		if target, err = plainPath(folder, e.Target); err != nil {
-			return bad()
-		}
-	} else {
-		rest, ok := strings.CutPrefix(e.Target, `\??\`)
-		if !ok || len(rest) < 3 || !isLetterByte(rest[0]) || rest[1] != ':' || rest[2] != '\\' {
-			return bad()
-		}
-		if target, err = plainPath(folder, rest); err != nil {
-			return bad()
-		}
+	target, err := linkTarget(repo, linkPath, e)
+	if err != nil {
+		return false, err
 	}
 	if !e.Dir {
 		return false, nil
@@ -869,6 +872,106 @@ func checkRepoFolderName(repo string) error {
 	for _, part := range strings.Split(rest, `\`) {
 		if part != "" && (endsInDotOrSpace(part) || isDeviceName(part)) {
 			return refuse(reasonPath, "%s names a path that is not a plain local path: %s", cutText(repo), cutText(part))
+		}
+	}
+	return nil
+}
+
+// leadsIntoWalked reports whether a link to a folder leads into a folder that the
+// walk of the work folder went into, so that everything git can reach through it
+// was looked at. A link into a .git folder does not: the walk never enters one,
+// and git follows a .git file behind a junction. Names are compared as Windows
+// knows them (long, in true letter case), so a short name such as GIT~1 or
+// another letter case cannot get past it. When the target cannot be looked at, it
+// does not lead into a walked folder.
+func leadsIntoWalked(fs repoFS, repo, target string, entered map[string]bool) bool {
+	if entered[strings.ToLower(target)] {
+		return true
+	}
+	trueRepo, err := fs.TruePath(repo)
+	if err != nil {
+		return false
+	}
+	trueTarget, err := fs.TruePath(target)
+	if err != nil || !isInside(trueTarget, trueRepo) {
+		return false
+	}
+	key := repo
+	if rest := strings.TrimLeft(trueTarget[len(strings.TrimRight(trueRepo, `\`)):], `\`); rest != "" {
+		key = repo + `\` + rest
+	}
+	return entered[strings.ToLower(key)]
+}
+
+// linkTarget is the place a link points to, as a drive path, when its stored
+// target is one that can be judged (see linkLeadsOut).
+func linkTarget(repo, linkPath string, e entryInfo) (string, error) {
+	bad := func() (string, error) {
+		return "", refuse(reasonLink, "%s is a link to a place that cannot be checked", cutText(showPath(repo, linkPath)))
+	}
+	if e.Target == "" {
+		return bad()
+	}
+	folder := linkPath
+	if i := strings.LastIndex(folder, `\`); i > 0 {
+		folder = folder[:i]
+	}
+	text := e.Target
+	if !e.Relative {
+		rest, ok := strings.CutPrefix(text, `\??\`)
+		if !ok || len(rest) < 3 || !isLetterByte(rest[0]) || rest[1] != ':' || rest[2] != '\\' {
+			return bad()
+		}
+		text = rest
+	}
+	target, err := plainPath(folder, text)
+	if err != nil {
+		return bad()
+	}
+	return target, nil
+}
+
+// checkTrackedPaths is for a walk of the work folder that did not finish (too
+// many entries, or a folder that could not be listed). Git is then told not to
+// look for new files, but it still follows a .git file in a folder that has taken
+// the place of a tracked file, and the walk may not have got there. So every
+// folder on the way to a tracked path is looked at through a no-link open: a link
+// is refused, a folder is judged as the walk judges a nested .git, and a look
+// that fails for any reason but "not there" refuses the repo. Submodules are
+// checked by checkSubmoduleFolders.
+func checkTrackedPaths(ctx context.Context, fs repoFS, p *gitPlace, es []indexEntry) error {
+	seen := map[string]entryKind{}
+	for _, e := range es {
+		if e.Mode == "160000" {
+			continue
+		}
+		dir := p.Repo
+		for _, part := range strings.Split(strings.TrimSuffix(e.Name, "/"), "/") {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			dir += `\` + part
+			key := strings.ToLower(dir)
+			kind, done := seen[key]
+			if !done {
+				info, err := fs.Look(dir)
+				if err != nil {
+					return refuseFor(err, dir)
+				}
+				kind = info.Kind
+				seen[key] = kind
+				switch kind {
+				case kindLink:
+					return refuse(reasonLink, linkSentence, cutText(showPath(p.Repo, dir)))
+				case kindFolder:
+					if err := checkNestedGit(fs, p.Repo, dir); err != nil {
+						return err
+					}
+				}
+			}
+			if kind != kindFolder {
+				break
+			}
 		}
 	}
 	return nil

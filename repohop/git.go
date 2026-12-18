@@ -221,6 +221,13 @@ func (g *gitSource) readState(ctx context.Context, path string) (State, error) {
 	if err != nil {
 		return State{}, err
 	}
+	if p.walkIncomplete {
+		// git will not look for new files, but it still follows a .git file in a folder that took
+		// the place of a tracked file
+		if err := checkTrackedPaths(ctx, fs, p, entries); err != nil {
+			return State{}, err
+		}
+	}
 	untracked := "--untracked-files=normal"
 	if note != "" {
 		untracked = "--untracked-files=no" // git then walks nothing

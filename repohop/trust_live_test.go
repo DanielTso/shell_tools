@@ -564,3 +564,103 @@ func TestHuskyRepoIsRead(t *testing.T) {
 		t.Errorf("a hook ran: %v", got)
 	}
 }
+
+// TestRefStorageWithAPlaceIsRefused: with core.repositoryformatversion=1,
+// extensions.refStorage=files://<folder> makes git read HEAD and every ref from
+// that folder (here a local one; a network path would be opened by every reading
+// command). Only the one git command that lists the settings may run: it does not
+// read refs.
+func TestRefStorageWithAPlaceIsRefused(t *testing.T) {
+	root := tempDir(t)
+	repo := newRepo(t, filepath.Join(root, "r"))
+	alt := filepath.Join(root, "altrefs")
+	writeFile(t, filepath.Join(alt, "HEAD"), "ref: refs/heads/elsewhere\n")
+	cfg := filepath.Join(repo, ".git", "config")
+	data, _ := os.ReadFile(cfg)
+	text := strings.Replace(string(data), "repositoryformatversion = 0", "repositoryformatversion = 1", 1) +
+		"[extensions]\n\trefStorage = files://" + filepath.ToSlash(alt) + "\n"
+	if err := os.WriteFile(cfg, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// control: git reads the branch from the other folder
+	if out, _ := gitRun(t, repo, "symbolic-ref", "HEAD"); !strings.Contains(out, "elsewhere") {
+		t.Skipf("control: git does not read refs from the place named (%q), so this proves nothing", out)
+	}
+	g := testSource(t)
+	ran := recordCommands(g)
+	_, err := g.State(context.Background(), repo)
+	nc := notChecked(t, err, reasonSettings)
+	if !strings.Contains(nc.Text, "extensions.refstorage") {
+		t.Errorf("text %q", nc.Text)
+	}
+	for _, name := range []string{"status", "ls-files", "rev-parse", "rev-list", "for-each-ref", "symbolic-ref"} {
+		if started(*ran, name) {
+			t.Errorf("%s was started", name)
+		}
+	}
+	if err := g.Fetch(context.Background(), repo); err == nil {
+		t.Error("a fetch was accepted")
+	} else {
+		notChecked(t, err, reasonSettings)
+	}
+}
+
+// TestJunctionIntoAGitFolderTurnsNewFilesOff: a junction inside the repo that
+// points into a .git folder lets git follow a .git file that the walk never saw
+// (it does not enter .git folders). Status then prints the junction as a folder
+// that holds a repo. So such a junction is a way out, like one that leaves the repo.
+func TestJunctionIntoAGitFolderTurnsNewFilesOff(t *testing.T) {
+	for _, nested := range []bool{false, true} {
+		root := tempDir(t)
+		repo := newRepo(t, filepath.Join(root, "r"))
+		other := newRepo(t, filepath.Join(root, "other"))
+		gitDir := filepath.Join(repo, ".git")
+		if nested {
+			sub := filepath.Join(repo, "sub")
+			os.MkdirAll(sub, 0o755)
+			gitT(t, sub, "init", "-q", "-b", "main")
+			gitDir = filepath.Join(sub, ".git")
+		}
+		pl := filepath.Join(gitDir, "pl")
+		writeFile(t, filepath.Join(pl, ".git"), "gitdir: "+filepath.ToSlash(filepath.Join(other, ".git"))+"\n")
+		mkJunction(t, filepath.Join(repo, "j1"), pl)
+		writeFile(t, filepath.Join(repo, "new.txt"), "x")
+
+		// control: git, asked to look for new files, follows the junction and reads the .git file
+		out, _ := gitRun(t, repo, "status", "--porcelain=v2", "--untracked-files=all")
+		followed := strings.Contains(out, "j1/")
+
+		g := testSource(t)
+		st, err := g.State(context.Background(), repo)
+		if err != nil {
+			t.Fatalf("nested %v: %v", nested, err)
+		}
+		if !strings.Contains(st.NewFilesNote, "j1 is a link that leads out of this repo") || st.Untracked != 0 {
+			t.Errorf("nested %v: %+v", nested, st)
+		}
+		if !followed {
+			t.Logf("nested %v: control: git did not list j1/, so only the note is proved", nested)
+		}
+	}
+}
+
+func TestTrackedFileThatBecameAFolderIsLookedAtWhenTheWalkStops(t *testing.T) {
+	old := maxWorkEntries
+	maxWorkEntries = 2
+	t.Cleanup(func() { maxWorkEntries = old })
+	repo := newRepo(t, filepath.Join(tempDir(t), "r"))
+	for _, n := range []string{"aaa1", "aaa2", "aaa3", "zzz"} {
+		writeFile(t, filepath.Join(repo, n), n)
+	}
+	gitT(t, repo, "add", "-A")
+	gitT(t, repo, "commit", "-q", "-m", "files")
+	os.Remove(filepath.Join(repo, "zzz"))
+	writeFile(t, filepath.Join(repo, "zzz", ".git"), "gitdir: //127.0.0.1/x/y\n")
+	g := testSource(t)
+	ran := recordCommands(g)
+	_, err := g.State(context.Background(), repo)
+	notChecked(t, err, reasonPath)
+	if started(*ran, "status") {
+		t.Error("status was started")
+	}
+}

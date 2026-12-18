@@ -1058,3 +1058,198 @@ func TestWorkFolderContextEndsTheWalk(t *testing.T) {
 		t.Errorf("error %v", err)
 	}
 }
+
+// ---- a link that leads into a .git folder ----
+
+func TestLinkIntoAGitFolderIsAWayOut(t *testing.T) {
+	build := func() *fakeFS {
+		f := newFakeFS()
+		f.plainRepo(`C:\r`)
+		f.file(`C:\r\.git\pl\.git`, "gitdir: C:/other/.git\n")
+		f.file(`C:\r\sub\.git\HEAD`, "x")
+		f.file(`C:\r\sub\.git\pl\.git`, "gitdir: C:/other/.git\n")
+		f.file(`C:\r\src\a.txt`, "x")
+		return f
+	}
+	for name, c := range map[string]struct {
+		target string
+		out    bool
+		trueOf map[string]string
+	}{
+		"into the repo's .git folder":      {`\??\C:\r\.git\pl`, true, nil},
+		"the .git folder itself":           {`\??\C:\r\.git`, true, nil},
+		"into a nested .git folder":        {`\??\C:\r\sub\.git\pl`, true, nil},
+		"the nested .git folder":           {`\??\C:\r\sub\.git`, true, nil},
+		"another case":                     {`\??\c:\R\.GIT\pl`, true, nil},
+		"a short name":                     {`\??\C:\r\GIT~1\pl`, true, map[string]string{`c:\r\git~1\pl`: `C:\r\.git\pl`}},
+		"a short name of a plain folder":   {`\??\C:\r\SRC~1`, false, map[string]string{`c:\r\src~1`: `C:\r\src`}},
+		"a folder that was walked":         {`\??\C:\r\src`, false, nil},
+		"the same in another case":         {`\??\C:\R\SRC`, false, nil},
+		"the repo itself":                  {`\??\C:\r`, false, nil},
+		"a folder that is not there":       {`\??\C:\r\nothing`, true, nil},
+		"a place that cannot be looked at": {`\??\C:\r\src\a.txt\x`, true, nil},
+	} {
+		f := build()
+		for k, v := range c.trueOf {
+			f.trueOf[k] = v
+		}
+		f.link(`C:\r\j1`, c.target, false, true)
+		p, err := checkBeforeGit(context.Background(), f, `C:\r`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		note, err := checkWorkFolder(context.Background(), f, p)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if (note != "") != c.out {
+			t.Errorf("%s: note %q, want a way out: %v", name, note, c.out)
+		}
+		if c.out && note != "j1 is a link that leads out of this repo" {
+			t.Errorf("%s: note %q", name, note)
+		}
+	}
+	// a relative link says the same
+	f := build()
+	f.link(`C:\r\src\j`, `..\.git\pl`, true, true)
+	p, _ := checkBeforeGit(context.Background(), f, `C:\r`)
+	if note, err := checkWorkFolder(context.Background(), f, p); err != nil || note == "" {
+		t.Errorf("a relative link into .git: note %q err %v", note, err)
+	}
+}
+
+// ---- a walk that did not finish ----
+
+// brokenWalkFS fails every Walk of the work folder, as a folder that cannot be listed does.
+type brokenWalkFS struct {
+	repoFS
+	look func(path string) error
+}
+
+func (b brokenWalkFS) Walk(ctx context.Context, dir string, visit func(string, dirEntry) bool) error {
+	return errors.New("access is denied")
+}
+
+func (b brokenWalkFS) Look(path string) (entryInfo, error) {
+	if b.look != nil {
+		if err := b.look(path); err != nil {
+			return entryInfo{}, err
+		}
+	}
+	return b.repoFS.Look(path)
+}
+
+// plantedRepo is a repo with a tracked file zzz/a that is now a folder holding a .git file.
+func plantedRepo(gitfile string) (*fakeFS, []indexEntry) {
+	f := newFakeFS()
+	f.plainRepo(`C:\r`)
+	for i := 0; i < 5; i++ {
+		f.file(fmt.Sprintf(`C:\r\aaa\f%d`, i), "x")
+	}
+	f.file(`C:\r\zzz\a\.git`, gitfile)
+	return f, []indexEntry{{"100644", "aaa/f0"}, {"100644", "zzz/a"}, {"160000", "libs/sub"}}
+}
+
+func TestTooBigWalkStillLooksAtTrackedPaths(t *testing.T) {
+	old := maxWorkEntries
+	maxWorkEntries = 3
+	t.Cleanup(func() { maxWorkEntries = old })
+	f, es := plantedRepo("gitdir: //h/s/x\n")
+	p, _ := checkBeforeGit(context.Background(), f, `C:\r`)
+	note, err := checkWorkFolder(context.Background(), f, p)
+	if err != nil || !strings.Contains(note, "more than 3 files and folders") {
+		t.Fatalf("note %q err %v", note, err)
+	}
+	if !p.walkIncomplete {
+		t.Fatal("the walk was cut short and says it was not")
+	}
+	err = checkTrackedPaths(context.Background(), f, p, es)
+	if err == nil {
+		t.Fatal("a .git file under a tracked path was not noticed")
+	}
+	asNotChecked(t, err, reasonPath)
+	if f.touchedBelow(`\\h\s`) {
+		t.Error("the network path was touched")
+	}
+	// a plain gitdir, and nothing planted, are fine
+	g, es := plantedRepo("gitdir: ../other/.git\n")
+	g.plainRepo(`C:\r\other`)
+	q, _ := checkBeforeGit(context.Background(), g, `C:\r`)
+	checkWorkFolder(context.Background(), g, q)
+	if err := checkTrackedPaths(context.Background(), g, q, es); err != nil {
+		t.Errorf("plain: %v", err)
+	}
+}
+
+func TestWalkErrorStillLooksAtTrackedPaths(t *testing.T) {
+	f, es := plantedRepo("gitdir: //h/s/x\n")
+	p, _ := checkBeforeGit(context.Background(), f, `C:\r`)
+	bf := brokenWalkFS{repoFS: f}
+	note, err := checkWorkFolder(context.Background(), bf, p)
+	if err != nil || !strings.Contains(note, "could not be read") || !p.walkIncomplete {
+		t.Fatalf("note %q err %v incomplete %v", note, err, p.walkIncomplete)
+	}
+	err = checkTrackedPaths(context.Background(), bf, p, es)
+	if err == nil {
+		t.Fatal("a .git file under a tracked path was not noticed")
+	}
+	asNotChecked(t, err, reasonPath)
+	// a look that fails for any reason but "not there" refuses the repo
+	g, es := plantedRepo("gitdir: ../other/.git\n")
+	q, _ := checkBeforeGit(context.Background(), g, `C:\r`)
+	bad := brokenWalkFS{repoFS: g, look: func(path string) error {
+		if strings.HasSuffix(strings.ToLower(path), `\zzz`) {
+			return errors.New("access is denied")
+		}
+		return nil
+	}}
+	err = checkTrackedPaths(context.Background(), bad, q, es)
+	if err == nil {
+		t.Fatal("a folder that could not be looked at was accepted")
+	}
+	asNotChecked(t, err, reasonGitFolder)
+	// a tracked path that became a link is refused
+	h, es := plantedRepo("gitdir: ../other/.git\n")
+	h.remove(`C:\r\zzz`)
+	h.link(`C:\r\zzz`, `\??\C:\elsewhere`, false, true)
+	r, _ := checkBeforeGit(context.Background(), h, `C:\r`)
+	err = checkTrackedPaths(context.Background(), h, r, es)
+	if err == nil {
+		t.Fatal("a tracked path that became a link was accepted")
+	}
+	asNotChecked(t, err, reasonLink)
+}
+
+func TestCompleteWalkIsNotIncomplete(t *testing.T) {
+	f, _ := plantedRepo("gitdir: ../other/.git\n")
+	f.plainRepo(`C:\r\other`)
+	p, _ := checkBeforeGit(context.Background(), f, `C:\r`)
+	if _, err := checkWorkFolder(context.Background(), f, p); err != nil || p.walkIncomplete {
+		t.Errorf("err %v incomplete %v", err, p.walkIncomplete)
+	}
+}
+
+func TestTrackedPathsThatAreFilesAreLookedAtOnce(t *testing.T) {
+	f := newFakeFS()
+	f.plainRepo(`C:\r`)
+	for i := 0; i < 20; i++ {
+		f.file(fmt.Sprintf(`C:\r\d\f%d`, i), "x")
+	}
+	p, _ := checkBeforeGit(context.Background(), f, `C:\r`)
+	var es []indexEntry
+	for i := 0; i < 20; i++ {
+		es = append(es, indexEntry{"100644", fmt.Sprintf("d/f%d", i)}, indexEntry{"040000", "d/"})
+	}
+	f.touched = nil
+	if err := checkTrackedPaths(context.Background(), f, p, es); err != nil {
+		t.Fatal(err)
+	}
+	count := map[string]int{}
+	for _, tp := range f.touched {
+		count[tp]++
+	}
+	if count[`c:\r\d`] > 1 {
+		t.Errorf("the folder d was looked at %d times", count[`c:\r\d`])
+	}
+}
