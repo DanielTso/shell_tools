@@ -1,7 +1,7 @@
 # repohop: design
 
 Status: **approved, built** (2026-12-17). Some hands-on checks are still open. Shared rules are in [ARCHITECTURE](../docs/ARCHITECTURE.md).
-A second version of the repo trust rules is at the end of this file. Daniel approved it on 2026-12-18; it is not built yet.
+A second version of the repo trust rules is at the end of this file. Daniel approved it on 2026-12-18. It is built, except the screen and `--json` (tasks B11 and B12 of `docs/plans/2026-12-18-trust-v2.md`).
 
 ## Brief
 
@@ -202,7 +202,7 @@ option. With no clear remote nothing is fetched, and the message says so.
 
 ## Repo trust, version 2
 
-Status: **approved** (2026-12-18), not built yet. It replaces "Repos are not trusted" and the fetch rules
+Status: **approved** (2026-12-18), built (the screen and `--json` separately). It replaces "Repos are not trusted" and the fetch rules
 above, and the matching rows under Risks. The plan with exact names and signatures comes next.
 
 Daniel's answers to the open questions:
@@ -311,7 +311,11 @@ Numbers in brackets in the findings table refer to these rules.
 
 - **Plain path (P).** Text is a plain path when: it is valid UTF-8 with no control character; after `/`
   becomes `\` it is either relative (no leading `\`, no `:`) or starts with a drive letter, `:` and `\`, with
-  no other `:`; and no part ends in a dot or a space. `..` and `.` parts and doubled separators are removed
+  no other `:`; and no part ends in a dot or a space or is a Windows device name (CON, PRN, AUX, NUL, COM0 to
+  COM9, LPT0 to LPT9, with any extension, also with the superscript digits). The same holds for every part of
+  the repo's own path: a repo whose folder, or a folder above it, ends in a dot or a space is not checked,
+  because the no-link walk opens such a name as written while git and the search follow the Windows rules
+  and land in another folder (*added after review, coordinator*). `..` and `.` parts and doubled separators are removed
   by text, against the folder the file is in, before anything is looked at. Everything else is refused:
   `\\host`, `\\?\`, `\??\`, `\\.\`, a leading single `\`, `C:x`, a path that climbs above the drive.
 - **Plain name (N).** A nickname for a remote or a filter: 1 to 100 characters from `A-Z a-z 0-9 . _ -`,
@@ -320,8 +324,12 @@ Numbers in brackets in the findings table refer to these rules.
   before, with "do not follow". The handle then says what the part is. A part that is a symbolic link, a
   junction or any other "points elsewhere" tag stops the open. Only "not found" means absent. Any other
   error means "cannot be checked", which refuses the repo. What is read comes from the same handle. The
-  walk starts at the repo folder, which the search reached without following a link. A path outside the
-  repo folder starts at the configured root it is under, or else at the drive.
+  walk starts at the longest configured root that holds the path, or else at the drive. The root and the
+  drive are the only things opened the ordinary way, because the user chose them. The repo folder is
+  walked to like any other part, so a repo folder that is swapped for a link after the search found it is
+  not followed. *Changed after review (coordinator): this text first said that the walk starts at the repo
+  folder. A repo that is under no root is walked from its drive, which needs the right to list the folders
+  above it, and fails closed.*
 
 **A. Before any git command (Go only)**
 
@@ -356,7 +364,9 @@ Numbers in brackets in the findings table refer to these rules.
    - the cleaned environment of version 1, `GIT_NO_LAZY_FETCH=1`, `GIT_OPTIONAL_LOCKS=0`, no stdin.
 10. **Which git.** At start, `repohop` finds `git.exe` on PATH as now. It runs `git version` in a
     one-process job. If that fails, it asks that git for `--exec-path` (in a two-process job, outside any
-    repo) and tries `..\..\bin\git.exe` from there the same way. The first that works is used for
+    repo) and tries `..\..\bin\git.exe` from there the same way, but only when the exec path starts with a
+    drive letter (an MSYS2 style `/usr/lib/git-core` would be taken on the current drive; *added after
+    review, coordinator*). The first that works is used for
     everything. If none works, `repohop` stops with a message. It never falls back to running git without
     the limit.
 
@@ -372,7 +382,7 @@ Numbers in brackets in the findings table refer to these rules.
     |---|---|---|
     | `core` | `repositoryformatversion`, `filemode`, `bare`, `logallrefupdates`, `symlinks`, `ignorecase`, `precomposeunicode`, `autocrlf`, `eol`, `safecrlf`, `longpaths`, `compression`, `loosecompression`, `quotepath`, `fscache`, `untrackedcache`, `preloadindex`, `sparsecheckout`, `sparsecheckoutcone`, `commentchar`, `commentstring`, `abbrev`, `checkstat`, `trustctime`, `ignorestat`, `protectntfs`, `protecthfs`, `splitindex`, `multipackindex`, `commitgraph`, `bigfilethreshold`, `whitespace`, `hidedotfiles`, `sharedrepository`, `warnambiguousrefs`, `fsync`, `fsyncmethod`, `fsyncobjectfiles`, `packedgitlimit`, `packedgitwindowsize`, `deltabasecachelimit`, `editor`, `pager`, `sshcommand`, `askpass` | none |
     | `core` | `worktree`, `hookspath`, `fsmonitor` | The value must have the form of a plain path (P). Git never uses it: rule 9 |
-    | `extensions` | everything | |
+    | `extensions` | `refstorage`, `objectformat`, `compatobjectformat`, `worktreeconfig`, `preciousobjects`, `relativeworktrees`, `partialclone` | `refstorage` exactly `files` or `reftable`. `objectformat` and `compatobjectformat` exactly `sha1` or `sha256`. The other three are booleans (or have no value). `partialclone` is a plain name (N). Anything else is refused, on the fetch list too. *Changed after review (coordinator): this row first said "everything", but `extensions.refStorage=files://<place>` makes git read HEAD and every ref from that place, and a network path there is opened by every reading command* |
     | `remote.<name>` | everything | `<name>` is a plain name (N) |
     | `remote` | `pushdefault` | |
     | `branch.<name>` | everything | `remote` and `pushremote`: `.` or a plain name (N). `merge`: no control character, `\`, `:` or `..`, and no leading `/` |
@@ -410,10 +420,18 @@ Numbers in brackets in the findings table refer to these rules.
       such a folder as an ordinary one;
     - a link whose stored target is not a relative path or a drive path (`\??\X:\...`) is refused: the repo
       is not checked;
-    - a junction or a symbolic link to a folder whose target is outside the repo folder is "a way out".
+    - a junction or a symbolic link to a folder is "a way out" unless its target is a folder that this walk went
+      into. That refuses a target outside the repo folder, and also a target inside a `.git` folder (git follows
+      a junction and reads a `.git` file behind it, and the walk never enters a `.git` folder), compared by
+      long names so that `GIT~1` and another letter case do not get past it. *Changed after review
+      (coordinator): this first said "outside the repo folder".*
 17. If the walk finds no way out and ends within 300,000 entries, status runs with
     `--untracked-files=normal`. Otherwise it runs with `--untracked-files=no`, which makes git walk nothing,
-    and the row says that **new files were not counted**, and why.
+    and the row says that **new files were not counted**, and why. When the walk did not finish (too many
+    entries, or a folder that could not be listed), git still follows a `.git` file in a folder that took the
+    place of a tracked file, so every folder on the way to a tracked path is looked at through a no-link
+    open: a link is refused, a folder is judged like a nested `.git`, and a look that fails for any reason
+    but "not there" refuses the repo. *Added after review (coordinator).*
 
 **F. After reading**
 
@@ -696,11 +714,18 @@ happened. No program can be started that way.
 
 ### Acceptance, version 2
 
-- [ ] No repo setting, filter name or file can make a read start a program (`TestReadingGitCannotStartAProgram`)
+- [x] No repo setting, filter name or file can make a read start a program (`TestReadingGitCannotStartAProgram`, with a control without the limit; `TestScanRunsNoRepoPrograms`, `TestScanRunsNoLFSExtension`)
 - [ ] A repo with an include, a link in `.git`, a path that is not plain, an unknown setting or an outside
       index name shows `not checked` with its reason, and is never shown as clean
+      (open: `State` returns the reason, proved by `TestScanStopsOnAnOrderFile`, `TestScanStopsOnAnInclude`,
+      `TestScanStopsOnAnOutsideIndexName`, `TestScanStopsOnAGitFileThatIsNotPlain`, `TestScanStopsOnAJunctionInsideGit`,
+      `TestRefStorageWithAPlaceIsRefused`; the text on the screen and in `--json` are tasks B11 and B12)
 - [ ] Every finding in the table above has a test that fails on today's code and passes after
-- [ ] A fresh clone, a Husky repo, a Git LFS repo, a linked worktree and a submodule are all checked
+      (open: the tests exist, see "Tests the builder must write"; each was seen red before its code, but not
+      re-run against the version 1 code)
+- [x] A fresh clone, a Husky repo, a Git LFS repo, a linked worktree and a submodule are all checked (`TestStateCounts`, `TestHuskyRepoIsRead`, `TestScanRunsNoLFSExtension`, `TestFetchWithLFSStillWorks`, `TestWorktreeAndSubmoduleAreRead`)
 - [ ] A repo with an `npm link`ed package shows its tracked changes and `*`
+      (open: tracked changes and the note are proved by `TestWayOutTurnsNewFilesOff` and
+      `TestJunctionIntoAGitFolderTurnsNewFilesOff`; the `*` on the screen is task B11)
 - [ ] Reading the repos under `C:\dev` takes no more than one second longer than today (hands-on)
-- [ ] A fetch from a local folder is refused, and a fetch from GitHub still works (hands-on)
+- [ ] A fetch from a local folder is refused, and a fetch from GitHub still works (hands-on; the refusal is proved by `TestFetchOfALocalRemoteIsNotStarted`, and a fetch over http from 127.0.0.1 by `TestFetch`)

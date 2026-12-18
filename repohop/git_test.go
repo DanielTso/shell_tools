@@ -14,9 +14,17 @@ import (
 	"time"
 )
 
+// testSource is a real git source whose only root is the folder that tests make
+// their repos in, so that a repo is reached from a root, as it is in use.
 func testSource(t *testing.T) *gitSource {
 	t.Helper()
-	g, err := newGitSource(DefaultConfig())
+	temp, err := filepath.EvalSymlinks(os.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.Roots = []string{temp}
+	g, err := newGitSource(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,6 +115,9 @@ func remoteAndClone(t *testing.T, root string) (origin, work string) {
 	gitT(t, root, "clone", "-q", "--bare", seed, origin)
 	work = filepath.Join(root, "work")
 	gitT(t, root, "clone", "-q", origin, work)
+	// A fetch only accepts a server, so work fetches over http from 127.0.0.1 and pushes to the folder.
+	gitT(t, work, "remote", "set-url", "--push", "origin", origin)
+	gitT(t, work, "remote", "set-url", "origin", serveRepos(t, root)+"/origin.git")
 	return origin, work
 }
 
@@ -237,7 +248,8 @@ func TestStateBrokenGitFolder(t *testing.T) {
 	if err == nil {
 		t.Fatalf("the outer repo's state was shown for the inner folder: %+v", st)
 	}
-	if !strings.Contains(err.Error(), "not a git repository") {
+	var nc notCheckedError
+	if !errors.As(err, &nc) || nc.Reason != reasonGitFolder { // version 2: refused by Go, git is not asked
 		t.Errorf("error %q", err)
 	}
 }
@@ -360,8 +372,19 @@ func TestFetchRefusals(t *testing.T) {
 			marker := filepath.Join(tempDir(t), "marker")
 			gitT(t, work, "config", "--local", key, `echo ran > "`+filepath.ToSlash(marker)+`"`)
 			err := g.Fetch(context.Background(), work)
+			// refused by the fetch list, or earlier by the read list (core.gitProxy is not on it)
 			var op repoSettingsError
-			if !errors.As(err, &op) || len(op.Keys) != 1 || !strings.EqualFold(op.Keys[0], key) {
+			var nc notCheckedError
+			switch {
+			case errors.As(err, &op):
+				if len(op.Keys) != 1 || !strings.EqualFold(op.Keys[0], key) {
+					t.Fatalf("error %v", err)
+				}
+			case errors.As(err, &nc):
+				if nc.Reason != reasonSettings || !strings.Contains(strings.ToLower(nc.Text), strings.ToLower(key)) {
+					t.Fatalf("error %v", err)
+				}
+			default:
 				t.Fatalf("error %v", err)
 			}
 			if _, serr := os.Stat(marker); serr == nil {
@@ -375,9 +398,9 @@ func TestFetchRefusals(t *testing.T) {
 
 	// a remote that is not there gives git's own message
 	broken := newRepo(t, filepath.Join(root, "broken"))
-	gitT(t, broken, "remote", "add", "origin", filepath.Join(root, "no such folder"))
+	gitT(t, broken, "remote", "add", "origin", serveRepos(t, root)+"/nothing.git")
 	err := g.Fetch(context.Background(), broken)
-	if err == nil || errors.Is(err, errNoRemote) || !strings.Contains(err.Error(), "does not appear to be a git repository") ||
+	if err == nil || errors.Is(err, errNoRemote) || !strings.Contains(err.Error(), "not found") ||
 		strings.HasPrefix(err.Error(), "fatal:") || strings.Contains(err.Error(), "\n") {
 		t.Errorf("missing remote: %v", err)
 	}
@@ -493,8 +516,22 @@ func TestScanRunsNoRepoPrograms(t *testing.T) {
 			t.Logf("State(%s): %v", dir, err) // an error is allowed here; a program running is not
 		}
 	}
+	// version 2 refuses this repo (a core.fsmonitor that is a shell command is not a plain path,
+	// and hook.* is not on the read list)
+	if _, err := g.State(context.Background(), repo); err == nil {
+		t.Error("a repo with core.fsmonitor set to a shell command was read")
+	} else {
+		notChecked(t, err, reasonSettings)
+	}
 	if got := mk.found(); len(got) != 0 {
 		t.Fatalf("programs from the repo ran during a scan: %v", got)
+	}
+	// Even with the settings check out of the way, git cannot start any of them: the one-process job.
+	for _, dir := range []string{repo, subDir} {
+		g.git(context.Background(), dir, overrides(nil), true, "status", "--porcelain")
+	}
+	if got := mk.found(); len(got) != 0 {
+		t.Fatalf("programs from the repo ran under the one-process limit: %v", got)
 	}
 
 	// Control: git on its own does run them, so this test can fail. The file
@@ -686,5 +723,110 @@ func TestScanRunsNoSubmoduleProgramWhateverTheRepoSaysAboutSubmodules(t *testing
 	gitRun(t, repo, "status", "--porcelain")
 	if len(mk.found()) == 0 {
 		t.Error("control: plain git status did not run the submodule's filter")
+	}
+}
+
+// ---- version 2: what git can and cannot do while reading ----
+
+// TestReadingGitCannotStartAProgram has three repos whose filters run a program
+// that leaves a mark: a filter called x, one called "" and one whose name is not
+// UTF-8. No override is given for them, so only the one-process job is left to
+// stop them. A control runs the same command without the limit.
+func TestReadingGitCannotStartAProgram(t *testing.T) {
+	for _, c := range []struct{ name, section, attr string }{
+		{"x", `[filter "x"]`, "* filter=x\n"},
+		{"empty", `[filter ""]`, "* filter=\n"},
+		{"not utf-8", "[filter \"\xff\"]", "* filter=\xff\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			repo := newRepo(t, filepath.Join(tempDir(t), "r"))
+			mk := &marks{dir: tempDir(t)}
+			writeFile(t, filepath.Join(repo, ".gitattributes"), c.attr)
+			gitT(t, repo, "add", ".gitattributes")
+			gitT(t, repo, "commit", "-q", "-m", "attributes")
+			cfg := filepath.Join(repo, ".git", "config")
+			old, _ := os.ReadFile(cfg)
+			if err := os.WriteFile(cfg, append(old, []byte("\n"+c.section+"\n\tclean = "+mk.cmd("clean", "; cat")+"\n")...), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			mk.clear()
+			// the same length, a later date: git has to look at the file again
+			writeFile(t, filepath.Join(repo, "README.md"), "world\n")
+			later := time.Now().Add(time.Hour)
+			os.Chtimes(filepath.Join(repo, "README.md"), later, later)
+
+			g := testSource(t)
+			out, err := g.git(context.Background(), repo, overrides(nil), true, "status", "--porcelain=v2")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(out), "README.md") {
+				t.Errorf("the changed file is not in the status: %q", out)
+			}
+			if got := mk.found(); len(got) != 0 {
+				t.Fatalf("a program from the repo ran: %v", got)
+			}
+
+			// Control: with no limit the same command runs the program.
+			mk.clear()
+			touch(t, filepath.Join(repo, "README.md"))
+			args := []string{"--no-optional-locks", "-C", repo, "status", "--porcelain=v2"}
+			if _, _, err := runJob(context.Background(), 0, "", g.exe, args, gitEnv(os.Environ(), repo, overrides(nil), true)); err != nil {
+				t.Fatal(err)
+			}
+			if len(mk.found()) == 0 {
+				t.Fatal("control: git without the limit did not run the filter, so the test proves nothing")
+			}
+		})
+	}
+}
+
+// bareLookalike is a folder with an empty .git beside HEAD, objects, refs and a
+// config that plants a remote. Git takes such a folder for a bare repo.
+func bareLookalike(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(tempDir(t), "fake")
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "HEAD"), "ref: refs/heads/main\n")
+	os.MkdirAll(filepath.Join(dir, "objects"), 0o755)
+	os.MkdirAll(filepath.Join(dir, "refs"), 0o755)
+	writeFile(t, filepath.Join(dir, "config"), "[remote \"planted\"]\n\turl = x\n")
+	return dir
+}
+
+func TestBareFallbackIsOff(t *testing.T) {
+	dir := bareLookalike(t)
+	g := testSource(t)
+	// Control: without the setting git reads the planted config.
+	args := []string{"-C", dir, "config", "--list"}
+	out, _, err := runJob(context.Background(), 1, "", g.exe, args, gitEnv(os.Environ(), dir, nil, true))
+	if err != nil || !strings.Contains(string(out), "planted") {
+		t.Skipf("control: git does not use the folder as a bare repo (%v %q), so the test proves nothing", err, out)
+	}
+	// `config --list` needs no repo, so it may succeed, but it must not read the planted file;
+	// a command that needs a repo fails.
+	out, _ = g.git(context.Background(), dir, overrides(nil), true, "config", "--list")
+	if strings.Contains(string(out), "planted") {
+		t.Errorf("the planted config was read: %q", out)
+	}
+	if out, err := g.git(context.Background(), dir, overrides(nil), true, "rev-parse", "--git-dir"); err == nil {
+		t.Fatalf("git used the folder as a bare repo: %q", out)
+	}
+}
+
+func TestWorktreeSettingIsNotUsed(t *testing.T) {
+	root := tempDir(t)
+	a := newRepo(t, filepath.Join(root, "a"))
+	b := newRepo(t, filepath.Join(root, "b"))
+	gitT(t, a, "config", "--local", "core.worktree", filepath.ToSlash(b))
+	g := testSource(t)
+	out, err := g.git(context.Background(), a, overrides(nil), true, "rev-parse", "--show-toplevel")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := filepath.FromSlash(strings.TrimSpace(string(out))); !strings.EqualFold(got, a) {
+		t.Errorf("the top folder is %q, want %q", got, a)
 	}
 }

@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net/http/cgi"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,6 +35,18 @@ func TestMain(m *testing.M) {
 		helperRecordEnv()
 	case "exit3": // stands in for leaving the screen with nothing chosen
 		os.Exit(3)
+	case "execpath": // a git that answers --exec-path only, with the text in REPOHOP_TEST_EXECPATH
+		for _, a := range os.Args[1:] {
+			if a == "--exec-path" {
+				fmt.Println(os.Getenv("REPOHOP_TEST_EXECPATH"))
+				os.Exit(0)
+			}
+		}
+		os.Exit(3)
+	case "cwd":
+		wd, _ := os.Getwd()
+		os.WriteFile(os.Getenv("REPOHOP_TEST_OUT"), []byte(wd), 0o600)
+		os.Exit(0)
 	}
 
 	empty, err := os.CreateTemp("", "repohop-gitconfig-*")
@@ -197,4 +211,48 @@ func tempDir(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return d
+}
+
+// mkJunction makes a junction at link that points to target. It needs no
+// privilege. The cleanup removes the junction itself, never what it points to.
+func mkJunction(t *testing.T, link, target string) {
+	t.Helper()
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+		t.Fatalf("cannot make a junction: %v %s", err, out)
+	}
+	t.Cleanup(func() { os.Remove(link) })
+}
+
+// mkSymlink makes a symbolic link, or skips the test where Windows refuses to.
+func mkSymlink(t *testing.T, link, target string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip("this machine cannot create symbolic links")
+	}
+	t.Cleanup(func() { os.Remove(link) })
+}
+
+// serveRepos serves the bare repos in root over http on 127.0.0.1 through git's
+// own git-http-backend, and returns the address to put before a repo's name:
+// address + "/name.git". Only the test uses it, and only on the loopback
+// address, so nothing leaves this machine. Repos are read-only here.
+func serveRepos(t *testing.T, root string) string {
+	t.Helper()
+	out, err := exec.Command("git", "--exec-path").Output()
+	if err != nil {
+		t.Fatalf("git --exec-path: %v", err)
+	}
+	backend := filepath.Join(filepath.FromSlash(strings.TrimSpace(string(out))), "git-http-backend.exe")
+	if _, err := os.Stat(backend); err != nil {
+		t.Skipf("git-http-backend.exe is not there (%v), so there is no server for a fetch", err)
+	}
+	h := &cgi.Handler{
+		Path: backend,
+		Env:  []string{"GIT_PROJECT_ROOT=" + root, "GIT_HTTP_EXPORT_ALL=1"},
+		InheritEnv: []string{"PATH", "SystemRoot", "SYSTEMROOT", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+			"GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"},
+	}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	return srv.URL
 }

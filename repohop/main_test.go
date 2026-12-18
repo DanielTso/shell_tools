@@ -236,7 +236,7 @@ func TestJSONWithRealGit(t *testing.T) {
 	if got["dirty"]["untracked"] != 1.0 || got["dirty"]["needsAttention"] != true {
 		t.Errorf("dirty: %v", got["dirty"])
 	}
-	if e, _ := got["broken"]["error"].(string); !strings.Contains(e, "not a git repository") || got["broken"]["needsAttention"] != true {
+	if e, _ := got["broken"]["error"].(string); !strings.Contains(e, "not a usable git folder") || got["broken"]["needsAttention"] != true {
 		t.Errorf("broken: %v", got["broken"])
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -149,7 +150,7 @@ func TestFetchRefusesANetworkPathRemote(t *testing.T) {
 		gitT(t, work, "remote", "add", "origin", u)
 		var refused repoSettingsError
 		err := testSource(t).Fetch(context.Background(), work)
-		if !errors.As(err, &refused) || !strings.Contains(strings.Join(refused.Keys, " "), "remote.origin.url (a network path)") {
+		if !errors.As(err, &refused) || !strings.Contains(strings.Join(refused.Keys, " "), "remote.origin.url (not a server address)") {
 			t.Errorf("%s: error %v", u, err)
 		}
 	}
@@ -184,7 +185,9 @@ func twoRemotes(t *testing.T) (work, a, b, headA, headB string) {
 		}
 		_ = bare
 	}
-	return work, a, b, headA, headB
+	// remotes are servers: a and b come back as the addresses of the two repos
+	addr := serveRepos(t, root)
+	return work, addr + "/a.git", addr + "/b.git", headA, headB
 }
 
 func hasObject(t *testing.T, repo, sha string) bool {
@@ -258,11 +261,13 @@ func TestFetchNeverReadsTheRemoteNameAsAnOption(t *testing.T) {
 	work, a, _, headA, _ := twoRemotes(t)
 	gitT(t, work, "config", "--local", "remote.-x.url", a)
 	gitT(t, work, "config", "--local", "remote.-x.fetch", "+refs/heads/*:refs/remotes/-x/*")
-	if err := testSource(t).Fetch(context.Background(), work); err != nil {
-		t.Fatal(err)
+	// version 2: such a name is not a plain name, so the fetch is refused before git is asked
+	err := testSource(t).Fetch(context.Background(), work)
+	if nc := notChecked(t, err, reasonSettings); !strings.Contains(nc.Text, "remote.-x.url (not a plain name)") {
+		t.Fatalf("error %v", err)
 	}
-	if !hasObject(t, work, headA) {
-		t.Error("a remote whose name starts with - was not fetched")
+	if hasObject(t, work, headA) {
+		t.Error("something was fetched from a remote whose name starts with -")
 	}
 }
 
@@ -371,5 +376,105 @@ func TestFetchOfAHuskyRepoRunsNoHook(t *testing.T) {
 	gitRun(t, work, "fetch", "--quiet")
 	if len(mk.found()) == 0 {
 		t.Error("control: plain git fetch did not run the hook, so the test proves nothing")
+	}
+}
+
+// ---- version 2: what a fetch accepts ----
+
+func TestFetchOfALocalRemoteIsNotStarted(t *testing.T) {
+	for _, u := range []string{".git/upstream", "C:/x", "../x", "file:///C:/x", "file:///%2F/h/s/r", "//h/s/r", "c:x", `\\h\s\r`} {
+		repo := newRepo(t, filepath.Join(tempDir(t), "work"))
+		gitT(t, repo, "config", "--local", "remote.origin.url", u)
+		g := testSource(t)
+		ran := recordCommands(g)
+		err := g.Fetch(context.Background(), repo)
+		var refused repoSettingsError
+		if !errors.As(err, &refused) || !strings.Contains(strings.Join(refused.Keys, " "), "remote.origin.url (not a server address)") {
+			t.Errorf("%s: error %v", u, err)
+		}
+		if started(*ran, "fetch") {
+			t.Errorf("%s: a fetch was started", u)
+		}
+	}
+}
+
+func TestFetchOfAnOddRemoteNameIsNotStarted(t *testing.T) {
+	_, work := remoteAndClone(t, tempDir(t))
+	gitT(t, work, "config", "--local", "remote.//127.0.0.1/s/x.url", "http://127.0.0.1:9/x.git")
+	g := testSource(t)
+	ran := recordCommands(g)
+	err := g.Fetch(context.Background(), work)
+	if nc := notChecked(t, err, reasonSettings); !strings.Contains(nc.Text, "(not a plain name)") {
+		t.Errorf("error %v", err)
+	}
+	if started(*ran, "fetch") {
+		t.Error("a fetch was started")
+	}
+}
+
+func TestFetchHoldsTheSettingsFiles(t *testing.T) {
+	_, work := remoteAndClone(t, tempDir(t))
+	g := testSource(t)
+	var during error
+	g.afterHold = func() {
+		during = os.WriteFile(filepath.Join(work, ".git", "config"), []byte("[core]\n\tbare = false\n"), 0o644)
+	}
+	if err := g.Fetch(context.Background(), work); err != nil {
+		t.Fatal(err)
+	}
+	if during == nil {
+		t.Error("the config could be written while the fetch held it")
+	}
+	cfg := filepath.Join(work, ".git", "config")
+	data, _ := os.ReadFile(cfg)
+	if err := os.WriteFile(cfg, data, 0o644); err != nil {
+		t.Errorf("the config is still held after the fetch: %v", err)
+	}
+}
+
+// changeBeforeHold writes config just before the hold of it starts.
+type changeBeforeHold struct {
+	repoFS
+	file string
+}
+
+func (c *changeBeforeHold) Hold(path string) (io.Closer, error) {
+	if strings.EqualFold(path, c.file) {
+		os.WriteFile(path, []byte("[core]\n\tbare = false\n[user]\n\tname = changed\n"), 0o644)
+	}
+	return c.repoFS.Hold(path)
+}
+
+func TestFetchNoticesAChangeBeforeTheHold(t *testing.T) {
+	_, work := remoteAndClone(t, tempDir(t))
+	g := testSource(t)
+	ran := recordCommands(g)
+	g.newFS = func(r string) repoFS {
+		return &changeBeforeHold{repoFS: newWinFS(r, g.cfg.Roots), file: filepath.Join(work, ".git", "config")}
+	}
+	err := g.Fetch(context.Background(), work)
+	notChecked(t, err, reasonChanged)
+	if started(*ran, "fetch") || len(*ran) != 0 {
+		t.Errorf("git was started: %v", *ran)
+	}
+}
+
+func TestFetchRefusesWorktreeConfigWithoutItsFile(t *testing.T) {
+	_, work := remoteAndClone(t, tempDir(t))
+	gitT(t, work, "config", "--local", "extensions.worktreeConfig", "true")
+	g := testSource(t)
+	ran := recordCommands(g)
+	err := g.Fetch(context.Background(), work)
+	var refused repoSettingsError
+	if !errors.As(err, &refused) || !strings.Contains(strings.Join(refused.Keys, " "), "extensions.worktreeconfig (there is no config.worktree file to hold)") {
+		t.Fatalf("error %v", err)
+	}
+	if started(*ran, "fetch") {
+		t.Error("a fetch was started")
+	}
+	// with the file there, the fetch is held and goes ahead
+	writeFile(t, filepath.Join(work, ".git", "config.worktree"), "[core]\n\tbare = false\n")
+	if err := testSource(t).Fetch(context.Background(), work); err != nil {
+		t.Errorf("with config.worktree: %v", err)
 	}
 }
