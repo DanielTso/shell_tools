@@ -49,8 +49,12 @@ func (r *stopRecord) get() *stopDoneMsg {
 
 const adminAdvice = "it needs administrator rights. Open an administrator terminal and start lockhound there."
 
+// who names a process for a message: the PID first, then its name, which came
+// from another program, so it is cleaned and cut. The PID never comes after a
+// name, because terminals count wide text in different ways and could push it
+// off the screen.
 func who(name string, pid uint32) string {
-	return fmt.Sprintf("%s (PID %d)", ui.Clean(name), pid)
+	return fmt.Sprintf("PID %d (%s)", pid, ui.Fit(name, 32))
 }
 
 // refusalText says why a row may not be stopped, from what the scan decided. It
@@ -91,4 +95,11 @@ func stopStatus(m stopDoneMsg) (text string, warn bool) {
 		return fmt.Sprintf("Cannot stop %s: %s", w, adminAdvice), true
 	}
 	return fmt.Sprintf("Could not stop %s: %s", w, ui.Clean(m.err.Error())), true
+}
+
+// nameAfter is lead followed by the name of a process, cut to fit a line width
+// cells wide with room for after behind it. The name comes last, so that nothing
+// of the tool's own can be pushed off the screen by it.
+func nameAfter(lead, name string, width int, after string) string {
+	return lead + ui.Fit(name, max(1, width-len(lead)-len(after))) + after
 }

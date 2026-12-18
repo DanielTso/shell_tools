@@ -33,7 +33,7 @@ func (s *Snapshot) check(pid, self uint32) error {
 	if !ok {
 		return ErrGone
 	}
-	who := fmt.Sprintf("%s, PID %d", in.Name, pid)
+	who := fmt.Sprintf("PID %d, %s", pid, in.Name)
 	if pid == 0 || pid == 4 {
 		return fmt.Errorf("%w (%s)", ErrProtected, who)
 	}

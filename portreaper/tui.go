@@ -367,7 +367,7 @@ func (m model) onConfirmKey(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.stopping, m.quitAsked, m.stopPort = true, false, c.port
 		m.record = &stopRecord{} // each stop has its own, so an older result cannot land in this one
 		last := c.targets[len(c.targets)-1]
-		m.setStatus(fmt.Sprintf("Stopping %s (PID %d)...", last.Name, last.PID), false)
+		m.setStatus(stoppingText(last, m.width), false)
 		return m, m.stopCmd(c.targets, c.port, holderIDs(m.all, c.port))
 	case ui.No:
 		m.confirm = nil
@@ -390,40 +390,24 @@ func (m model) openConfirm(tree bool) (tea.Model, tea.Cmd) {
 		m.setStatus(describeErrTUI(err), true)
 		return m, nil
 	}
-	main := targets[len(targets)-1]
-	title := fmt.Sprintf("Stop %s (PID %d) holding port %d?", main.Name, main.PID, row.Port)
-	if tree {
-		title = fmt.Sprintf("Stop %s (PID %d) and %d child process(es)?", main.Name, main.PID, len(targets)-1)
-	}
 	room := max(1, m.height-6) // lines left for targets
-	var lines []string
-	for i, t := range targets {
-		if i == room && len(targets) > room+1 {
-			lines = append(lines, fmt.Sprintf("... and %d more", len(targets)-i))
-			break
-		}
-		role := ""
-		if t.PID != main.PID {
-			role = "  (child)"
-		}
-		folder := t.Folder
-		if t.NeedsAdmin {
-			folder = "(needs admin)"
-		}
-		lines = append(lines, fmt.Sprintf("%s  PID %d%s  %s", t.Name, t.PID, role, folder))
-	}
-	lines = append(lines, "This is a hard stop: the program gets no chance to save its work.")
 	m.confirm = &confirmState{
-		Confirm: ui.Confirm{Title: title, Lines: lines},
+		Confirm: ui.Confirm{Compose: func(width int) (string, []string) {
+			return confirmText(targets, row.Port, tree, room, width)
+		}},
 		targets: targets, port: row.Port, row: keyOf(row),
 	}
 	return m, nil
 }
 
+// The columns the tool writes itself, PORT and PID, come before the ones that
+// hold text from other programs. A name or folder can be drawn narrower or wider
+// than it is counted, and can look like a column of its own; behind the PID it
+// cannot move it or take its place under the heading.
 var tableCols = []ui.Column{
 	{Title: "PORT", Min: 5},
-	{Title: "PROCESS", Min: 7},
 	{Title: "PID", Min: 5, DropBelow: 70},
+	{Title: "PROCESS", Min: 7},
 	{Title: "FOLDER", Min: 12, Flex: true, DropBelow: 40},
 	{Title: "COMMAND", Min: 12, Flex: true, DropBelow: 90},
 }
@@ -446,7 +430,7 @@ func (m model) tableRows() [][]string {
 		case cmd == "":
 			cmd = "-"
 		}
-		out[i] = []string{fmt.Sprint(r.Port), r.Process, fmt.Sprint(r.PID), folder, cmd}
+		out[i] = []string{fmt.Sprint(r.Port), fmt.Sprint(r.PID), r.Process, folder, cmd}
 	}
 	return out
 }
@@ -643,10 +627,10 @@ func stopStatus(msg stopDoneMsg) (string, bool) {
 	case msg.res.Freed:
 		return fmt.Sprintf("%s Port %d is free.", head, port), false
 	case msg.res.TakenBy != nil:
-		s := fmt.Sprintf("%s But port %d was taken again by %s (PID %d)",
-			head, port, msg.res.TakenBy.Process, msg.res.TakenBy.PID)
+		s := fmt.Sprintf("%s But port %d was taken again by %s",
+			head, port, who(msg.res.TakenBy.Process, msg.res.TakenBy.PID))
 		if msg.res.TakenByParent != "" {
-			s += ", started by " + msg.res.TakenByParent
+			s += ", started by " + ui.Clean(msg.res.TakenByParent)
 		}
 		s += "."
 		if still != "" {

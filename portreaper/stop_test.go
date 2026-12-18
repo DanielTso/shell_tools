@@ -510,7 +510,7 @@ func TestKillPartialTreeNamesWhatWasStoppedThenTheError(t *testing.T) {
 	if code := run(a, []string{"kill", "3000", "--tree", "--yes"}); code != cli.Failure {
 		t.Fatalf("exit %d", code)
 	}
-	if o := out.String(); !strings.Contains(o, "Stopped esbuild (PID 12)") || !strings.Contains(o, "Stopped tsc (PID 13)") || strings.Contains(o, "Stopped node") {
+	if o := out.String(); !strings.Contains(o, "Stopped PID 12 (esbuild)") || !strings.Contains(o, "Stopped PID 13 (tsc)") || strings.Contains(o, "Stopped node") {
 		t.Errorf("stdout %q", o)
 	}
 	if !strings.Contains(errb.String(), "administrator") {

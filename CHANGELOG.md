@@ -17,6 +17,25 @@ Changes that matter to people who use the tools. The format follows
   fetch on request.
 - `--json`, `--version` and `--help` in every tool.
 
+### Security
+
+- `portreaper` and `lockhound` no longer crash, or write one byte past a buffer, when another program sets an
+  odd length for its own working folder.
+- `portreaper`: a program name with a hidden-text control character can no longer hide the real PID and port in the
+  stop confirmation.
+- `lockhound`: the "Check with" command it prints now quotes every kind of single quote that PowerShell accepts, so a
+  folder name with a curly quote cannot add commands.
+- A very long run of combining characters in a name, branch or path can no longer freeze the screen while it is
+  drawn.
+
+### Changed
+
+- `portreaper` and `lockhound`: the stop confirmation and the messages after it now lead with the PID and port,
+  for example `Stop PID 10 on port 3000: node?`, and the program's name comes last, so a long or odd name cannot
+  push them off the screen.
+- `portreaper` and `lockhound`: the PID column now comes before the process name, and the lists printed by
+  `portreaper kill` give the PID first with a shortened name, so an odd name cannot disturb the numbers.
+
 ### Known limits
 
 - The `.exe` files are not signed, so Windows SmartScreen may warn about them.

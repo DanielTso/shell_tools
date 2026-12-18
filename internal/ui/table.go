@@ -3,8 +3,6 @@ package ui
 import (
 	"strings"
 	"unicode"
-
-	"charm.land/lipgloss/v2"
 )
 
 // Column describes one table column.
@@ -28,6 +26,7 @@ const (
 func Clean(s string) string {
 	var b strings.Builder
 	rs := []rune(s)
+	noTerminator := false
 	for i := 0; i < len(rs); i++ {
 		r := rs[i]
 		switch {
@@ -36,7 +35,18 @@ func Clean(s string) string {
 		case r == 0x9b: // C1 CSI
 			i = skipCSI(rs, i+1)
 		case r == 0x9d || r == 0x90 || r == 0x98 || r == 0x9e || r == 0x9f: // C1 string introducers
-			i = skipString(rs, i+1)
+			// With no terminator the introducer alone is dropped, not the rest of
+			// the text: what follows may be text the program wrote itself.
+			// Once a search has found no terminator, none is left after that point
+			// either, so later introducers are dropped without searching again.
+			if noTerminator {
+				break
+			}
+			if end, ok := skipString(rs, i+1); ok {
+				i = end
+			} else {
+				noTerminator = true
+			}
 		case unicode.IsControl(r):
 		case isBidi(r):
 		default:
@@ -47,7 +57,7 @@ func Clean(s string) string {
 }
 
 func isBidi(r rune) bool {
-	return r == 0x200e || r == 0x200f || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069)
+	return r == 0x061c || r == 0x200e || r == 0x200f || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069)
 }
 
 // skipEscape returns the index of the last rune of the escape sequence that
@@ -60,7 +70,8 @@ func skipEscape(rs []rune, i int) int {
 	case '[':
 		return skipCSI(rs, i+2)
 	case ']', 'P', 'X', '^', '_':
-		return skipString(rs, i+2)
+		end, _ := skipString(rs, i+2) // an unterminated string swallows the rest
+		return end
 	}
 	// ESC, optional intermediates (0x20-0x2f), then one final byte.
 	j := i + 1
@@ -89,17 +100,18 @@ func skipCSI(rs []rune, j int) int {
 }
 
 // skipString skips an OSC/DCS-style string up to BEL or ST (ESC \). An
-// unterminated string swallows the rest of the text, which is the safe choice.
-func skipString(rs []rune, j int) int {
+// unterminated string swallows the rest of the text, which is the safe choice
+// for ESC sequences. terminated says whether a terminator was found.
+func skipString(rs []rune, j int) (end int, terminated bool) {
 	for ; j < len(rs); j++ {
 		if rs[j] == 0x07 || rs[j] == 0x9c {
-			return j
+			return j, true
 		}
 		if rs[j] == 0x1b && j+1 < len(rs) && rs[j+1] == '\\' {
-			return j + 1
+			return j + 1, true
 		}
 	}
-	return len(rs) - 1
+	return len(rs) - 1, false
 }
 
 // cut shortens s to at most w display cells, ending with an ellipsis when it
@@ -108,32 +120,25 @@ func cut(s string, w int) string {
 	if w <= 0 {
 		return ""
 	}
-	if lipgloss.Width(s) <= w {
+	if Width(s) <= w {
 		return s
 	}
 	if w == 1 {
 		return ellipsis
 	}
-	var b strings.Builder
-	for _, r := range s {
-		if lipgloss.Width(b.String()+string(r)+ellipsis) > w {
-			break
-		}
-		b.WriteRune(r)
+	head, _, hw := Split(s, w-Width(ellipsis))
+	if hw > w-Width(ellipsis) { // the first cluster alone is too wide
+		return ellipsis
 	}
-	out := b.String() + ellipsis
-	for lipgloss.Width(out) > w { // a cluster the loop mis-measured
-		rs := []rune(out)
-		if len(rs) <= 2 {
-			return ellipsis
-		}
-		out = string(rs[:len(rs)-2]) + ellipsis
+	out := head + ellipsis
+	if Width(out) > w { // a cluster that was measured differently alone
+		return ellipsis
 	}
 	return out
 }
 
 func pad(s string, w int) string {
-	if d := w - lipgloss.Width(s); d > 0 {
+	if d := w - Width(s); d > 0 {
 		return s + strings.Repeat(" ", d)
 	}
 	return s
@@ -165,9 +170,9 @@ func Table(width, height int, cols []Column, rows [][]string, selected int, th T
 	// Natural widths, then shrink flexible columns, then the rest, to fit.
 	w := make([]int, len(cols))
 	for _, c := range vis {
-		w[c] = max(cols[c].Min, lipgloss.Width(cols[c].Title))
+		w[c] = max(cols[c].Min, Width(cols[c].Title))
 		for r := range cells {
-			w[c] = max(w[c], lipgloss.Width(cells[r][c]))
+			w[c] = max(w[c], Width(cells[r][c]))
 		}
 	}
 	total := func() int {

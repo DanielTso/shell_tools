@@ -629,7 +629,7 @@ func TestTUITreeWithOneChildAlreadyEndedNamesOnlyTheRest(t *testing.T) {
 	rec.after = func(uint32) { src.ls = nil }
 	m, cmd := send(t, m, press("y"))
 	m = feed(t, m, cmd)
-	if s := m.status; strings.Contains(s, "esbuild") || !strings.Contains(s, "node (PID 10)") || !strings.Contains(s, "free") {
+	if s := m.status; strings.Contains(s, "esbuild") || !strings.Contains(s, "PID 10 (node)") || !strings.Contains(s, "free") {
 		t.Errorf("status %q", s)
 	}
 }
@@ -1072,7 +1072,7 @@ func TestFinishTUIPrintsTheResultWhenItArrivedJustBeforeTheQuit(t *testing.T) {
 			if code != c.code || !strings.Contains(e, c.want) || strings.Contains(e, "had not finished") || strings.Count(e, "\n") != 1 {
 				t.Errorf("exit %d stderr %q", code, e)
 			}
-			if !strings.Contains(e, "Stopped node (PID 10)") {
+			if !strings.Contains(e, "Stopped PID 10 (node)") {
 				t.Errorf("stderr does not say what was stopped: %q", e)
 			}
 		})

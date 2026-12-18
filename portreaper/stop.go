@@ -24,7 +24,7 @@ type StopResult struct {
 	Stopped        []winproc.ID // processes this run ended, in order
 	Freed          bool         // nothing is listening on the port any more
 	TakenBy        *Row         // a new process listening on the port, if any
-	TakenByParent  string       // its parent, such as "nodemon (PID 12)"
+	TakenByParent  string       // its parent, such as "PID 12 (nodemon)"
 	StillListening []Row        // holders from before the stop that were not stopped and still listen
 }
 
@@ -36,10 +36,10 @@ func Targets(ps Processes, row Row, tree bool) ([]winproc.Info, error) {
 	if row.System {
 		why := "a Windows system process"
 		if len(row.Services) > 0 {
-			why = "hosting the Windows service " + strings.Join(row.Services, ", ")
+			why = "hosting the Windows service " + ui.Clean(strings.Join(row.Services, ", "))
 		}
-		return nil, fmt.Errorf("port %d is held by %s (PID %d), %s; it cannot be stopped",
-			row.Port, row.Process, row.PID, why)
+		return nil, fmt.Errorf("port %d is held by %s, %s; it cannot be stopped",
+			row.Port, who(row.Process, row.PID), why)
 	}
 	self, ok := ps.Lookup(row.PID)
 	if !ok {
@@ -49,13 +49,13 @@ func Targets(ps Processes, row Row, tree bool) ([]winproc.Info, error) {
 		return nil, fmt.Errorf("%w (PID %d)", winproc.ErrChanged, row.PID)
 	}
 	if err := ps.CanTerminate(row.PID); err != nil {
-		return nil, fmt.Errorf("cannot stop %s (PID %d): %w", self.Name, row.PID, err)
+		return nil, fmt.Errorf("cannot stop %s: %w", who(self.Name, row.PID), cleanErr{err})
 	}
 	var out []winproc.Info
 	if tree {
 		for _, c := range ps.Descendants(row.PID) {
 			if err := ps.CanTerminate(c.PID); err != nil {
-				return nil, fmt.Errorf("cannot stop the whole tree: child %s (PID %d) is refused: %w", c.Name, c.PID, err)
+				return nil, fmt.Errorf("cannot stop the whole tree: child %s is refused: %w", who(c.Name, c.PID), cleanErr{err})
 			}
 			out = append(out, c)
 		}
@@ -81,7 +81,7 @@ func Stop(ctx context.Context, src Source, stop func(winproc.ID) error, port uin
 			continue
 		}
 		if err != nil {
-			return res, fmt.Errorf("stop %s (PID %d): %w", t.Name, t.PID, err)
+			return res, fmt.Errorf("stop %s: %w", who(t.Name, t.PID), cleanErr{err})
 		}
 		res.Stopped = append(res.Stopped, t.ID)
 	}
@@ -211,7 +211,7 @@ func describeTaker(ps Processes, l Listener) (*Row, string) {
 	parent := ""
 	if in, ok := ps.Lookup(l.PID); ok {
 		if p, ok := ps.Lookup(in.ParentPID); ok {
-			parent = fmt.Sprintf("%s (PID %d)", p.Name, p.PID)
+			parent = who(p.Name, p.PID)
 		} else {
 			parent = fmt.Sprintf("PID %d (no longer running)", in.ParentPID)
 		}
@@ -238,7 +238,7 @@ func runKill(a app, port uint16, tree, yes bool) int {
 	case len(held) > 1:
 		fmt.Fprintf(a.err, "portreaper: more than one process is listening on port %d. Nothing was stopped:\n", port)
 		for _, r := range held {
-			fmt.Fprintf(a.err, "  %s (PID %d)  %s  %s\n", ui.Clean(r.Process), r.PID, strings.Join(r.Addresses, ","), ui.Clean(r.Folder))
+			fmt.Fprintf(a.err, "  PID %d  %s  %s  %s\n", r.PID, ui.Fit(r.Process, 32), strings.Join(r.Addresses, ","), ui.Clean(r.Folder))
 		}
 		fmt.Fprintf(a.err, "Pick one in the interactive list: portreaper %d\n", port)
 		return cli.Failure
@@ -256,7 +256,7 @@ func runKill(a app, port uint16, tree, yes bool) int {
 			if t.NeedsAdmin {
 				folder = "(needs admin)"
 			}
-			fmt.Fprintf(a.out, "  %s  PID %d  %s\n", ui.Clean(t.Name), t.PID, folder)
+			fmt.Fprintf(a.out, "  PID %d  %s  %s\n", t.PID, ui.Fit(t.Name, 32), folder)
 		}
 		fmt.Fprintln(a.out, "This is a hard stop: the program gets no chance to save its work.")
 		if !cli.Confirm(a.in, a.out, fmt.Sprintf("Stop %d process(es)? [y/N] ", len(targets))) {
@@ -280,7 +280,7 @@ func runKill(a app, port uint16, tree, yes bool) int {
 		fmt.Fprintf(a.out, "Port %d is free.\n", port)
 		return cli.OK
 	case res.TakenBy != nil:
-		fmt.Fprintf(a.err, "portreaper: port %d was taken again by %s (PID %d)", port, ui.Clean(res.TakenBy.Process), res.TakenBy.PID)
+		fmt.Fprintf(a.err, "portreaper: port %d was taken again by %s", port, who(res.TakenBy.Process, res.TakenBy.PID))
 		if res.TakenByParent != "" {
 			fmt.Fprintf(a.err, ", started by %s", ui.Clean(res.TakenByParent))
 		}
@@ -300,7 +300,7 @@ func runKill(a app, port uint16, tree, yes bool) int {
 func describe(targets []winproc.Info, id winproc.ID) string {
 	for _, t := range targets {
 		if t.ID == id {
-			return fmt.Sprintf("%s (PID %d)", ui.Clean(t.Name), t.PID)
+			return who(t.Name, t.PID)
 		}
 	}
 	return fmt.Sprintf("PID %d", id.PID)
@@ -332,7 +332,7 @@ func holderIDs(rows []Row, port uint16) []winproc.ID {
 func stillListening(rows []Row, port uint16) string {
 	var names []string
 	for _, r := range rows {
-		names = append(names, fmt.Sprintf("%s (PID %d)", ui.Clean(r.Process), r.PID))
+		names = append(names, who(r.Process, r.PID))
 	}
 	return fmt.Sprintf("port %d is still in use by %s, which was already listening.", port, strings.Join(names, ", "))
 }
@@ -357,4 +357,61 @@ func describeErrTUI(err error) string {
 		return err.Error() + ". Open an administrator terminal and start portreaper there."
 	}
 	return err.Error()
+}
+
+// confirmText writes the question for stopping targets (the last one is the
+// process on the port, the others are its children), for a screen width cells
+// wide. Process names and folders come from other programs, so each is cleaned
+// alone and cut, and always comes after the words the tool wrote itself: the
+// PID, the port and the "(child)" marker. Terminals count wide text in
+// different ways, so a name must never sit in front of them.
+func confirmText(targets []winproc.Info, port uint16, tree bool, room, width int) (string, []string) {
+	main := targets[len(targets)-1]
+	lead := fmt.Sprintf("Stop PID %d on port %d: ", main.PID, port)
+	if tree {
+		lead = fmt.Sprintf("Stop PID %d and %d child process(es): ", main.PID, len(targets)-1)
+	}
+	title := lead + ui.Fit(main.Name, max(1, width-len(lead)-len("?"))) + "?"
+
+	var lines []string
+	for i, t := range targets {
+		if i == room && len(targets) > room+1 {
+			lines = append(lines, fmt.Sprintf("... and %d more", len(targets)-i))
+			break
+		}
+		role := ""
+		if t.PID != main.PID {
+			role = " (child)"
+		}
+		folder := ui.Clean(t.Folder)
+		if t.NeedsAdmin {
+			folder = "(needs admin)"
+		}
+		head := fmt.Sprintf("PID %d%s  ", t.PID, role)
+		name := ui.Fit(t.Name, max(1, min(width/2, width-len(head)-2)))
+		lines = append(lines, head+name+"  "+folder)
+	}
+	lines = append(lines, "This is a hard stop: the program gets no chance to save its work.")
+	return title, lines
+}
+
+// who names a process in a message: the PID first, then its name, which came
+// from another program, so it is cleaned and cut.
+func who(name string, pid uint32) string {
+	return fmt.Sprintf("PID %d (%s)", pid, ui.Fit(name, 32))
+}
+
+// cleanErr is err with its text cleaned. Messages from winproc hold the name of
+// the program, which came from another program. It still matches what it wraps.
+type cleanErr struct{ err error }
+
+func (e cleanErr) Error() string { return ui.Clean(e.err.Error()) }
+func (e cleanErr) Unwrap() error { return e.err }
+
+// stoppingText is the status while a stop runs. The name is cut to fit a screen
+// width cells wide, with the space the status line puts in front, and comes
+// after the PID.
+func stoppingText(t winproc.Info, width int) string {
+	lead := fmt.Sprintf("Stopping PID %d: ", t.PID)
+	return lead + ui.Fit(t.Name, max(1, width-1-len(lead)-len("..."))) + "..."
 }

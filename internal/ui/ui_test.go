@@ -19,6 +19,7 @@ func TestClean(t *testing.T) {
 		"x\x1b[2J\x1b[Hy":                    "xy",
 		"x\u009b31my":                        "xy",
 		"x\u202eerif\u202cy":                 "xerify",
+		"a\u061cb":                           "ab", // Arabic letter mark
 		"tab\there\r\n":                      "tabhere",
 		"trailing\x1b":                       "trailing",
 		"\x1b(Bq":                            "q",
@@ -250,5 +251,67 @@ func TestNormalizeDropsLockModifiers(t *testing.T) {
 		if got.String() != c.want || got.Key().Mod&(tea.ModCapsLock|tea.ModNumLock) != 0 {
 			t.Errorf("Normalize(%+v) = %q (mod %v), want %q", c.in.Key(), got.String(), got.Key().Mod, c.want)
 		}
+	}
+}
+
+// A C1 string introducer with no terminator after it must drop only itself:
+// the text after it can be text the program wrote, such as a PID.
+func TestCleanUnterminatedC1IntroducerKeepsTheRest(t *testing.T) {
+	for _, intro := range []string{"\u009d", "\u0090", "\u0098", "\u009e", "\u009f"} {
+		in := "node (PID 4242) holding port 3000" + intro + ".exe (PID 77)"
+		want := "node (PID 4242) holding port 3000.exe (PID 77)"
+		if got := Clean(in); got != want {
+			t.Errorf("Clean(%q) = %q, want %q", in, got, want)
+		}
+	}
+	// A terminated string is still removed whole.
+	if got, want := Clean("x\u009dtitle\u009cy"), "xy"; got != want {
+		t.Errorf("terminated: %q, want %q", got, want)
+	}
+	if got, want := Clean("x\u009dtitle\x07y"), "xy"; got != want {
+		t.Errorf("BEL terminated: %q, want %q", got, want)
+	}
+}
+
+func TestFitCleansAndCutsToWidth(t *testing.T) {
+	cases := []struct {
+		in   string
+		w    int
+		want string
+	}{
+		{"node", 10, "node"},
+		{"a\x1b[31mb\u009dc", 10, "abc"},
+		{"abcdefghij", 5, "abcd…"},
+		{"abc", 0, ""},
+		{strings.Repeat("\u3000", 100), 9, "\u3000\u3000\u3000\u3000…"},
+	}
+	for _, c := range cases {
+		if got := Fit(c.in, c.w); got != c.want {
+			t.Errorf("Fit(%q, %d) = %q, want %q", c.in, c.w, got, c.want)
+		}
+	}
+}
+
+// Compose lets a tool build the question for the width it is drawn at, so that
+// it can shorten text that came from other programs and keep its own words.
+func TestConfirmComposeIsGivenTheWidth(t *testing.T) {
+	var seen []int
+	c := Confirm{Compose: func(width int) (string, []string) {
+		seen = append(seen, width)
+		return "Stop " + Fit(strings.Repeat("x", 200), width-15) + " (PID 7)?", []string{"line " + strings.Repeat("y", 200)}
+	}}
+	for _, w := range []int{80, 30} {
+		out := c.View(w, NewTheme(true))
+		if !strings.Contains(out, "(PID 7)?") {
+			t.Errorf("width %d: %q", w, out)
+		}
+		for _, l := range strings.Split(out, "\n") {
+			if lipgloss.Width(l) > w {
+				t.Errorf("width %d: line %q is %d wide", w, l, lipgloss.Width(l))
+			}
+		}
+	}
+	if len(seen) != 2 || seen[0] != 80 || seen[1] != 30 {
+		t.Errorf("Compose was given %v", seen)
 	}
 }

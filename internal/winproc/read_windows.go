@@ -209,6 +209,16 @@ func readFolder(pid uint32) (string, error) {
 	}
 	defer windows.CloseHandle(h)
 
+	// read fills buf from the other process's memory, and never asks for more
+	// bytes than buf holds.
+	read := func(addr uintptr, buf []byte) error {
+		if len(buf) == 0 {
+			return errors.New("nothing to read")
+		}
+		var n uintptr
+		return windows.ReadProcessMemory(h, addr, &buf[0], uintptr(len(buf)), &n)
+	}
+
 	var wow uintptr
 	if err := windows.NtQueryInformationProcess(h, ntProcessWow64Information,
 		unsafe.Pointer(&wow), uint32(unsafe.Sizeof(wow)), nil); err != nil {
@@ -216,10 +226,6 @@ func readFolder(pid uint32) (string, error) {
 		return "", fmt.Errorf("%w: %w", errWow64, ntErr(err))
 	}
 	if wow != 0 {
-		read := func(addr uintptr, buf []byte) error {
-			var n uintptr
-			return windows.ReadProcessMemory(h, addr, &buf[0], uintptr(len(buf)), &n)
-		}
 		folder, err := folder32(wow, read)
 		if err != nil {
 			return "", fmt.Errorf("%w: %w", errWow64, err)
@@ -227,35 +233,32 @@ func readFolder(pid uint32) (string, error) {
 		return folder, nil
 	}
 
-	var pbi windows.PROCESS_BASIC_INFORMATION
+	var pbi processBasicInfo
 	if err := windows.NtQueryInformationProcess(h, windows.ProcessBasicInformation,
 		unsafe.Pointer(&pbi), uint32(unsafe.Sizeof(pbi)), nil); err != nil {
 		return "", ntErr(err)
 	}
-	if pbi.PebBaseAddress == nil {
+	if pbi.PebBaseAddress == 0 {
 		return "", errors.New("no PEB")
 	}
-	var n uintptr
-	var peb windows.PEB
-	if err := windows.ReadProcessMemory(h, uintptr(unsafe.Pointer(pbi.PebBaseAddress)),
-		(*byte)(unsafe.Pointer(&peb)), unsafe.Sizeof(peb), &n); err != nil {
-		return "", err
+	// Nothing of the other process is read into a Go type: its memory holds
+	// whatever that program wrote, and a pointer field with a hostile value must
+	// never be where the garbage collector can see it. The blocks are read as
+	// bytes and the few fields needed are decoded by offset.
+	return folder64(pbi.PebBaseAddress, read)
+}
+
+// cwdBuffer makes the buffer for a working folder whose byte length, length,
+// was read from another process's memory, which can hold any value. A length
+// that is zero or odd cannot be a UTF-16 string and is refused. The size it
+// returns is the number of bytes of the buffer, and is the only size that may
+// be given to ReadProcessMemory.
+func cwdBuffer(length uint16) ([]uint16, uintptr, error) {
+	if length == 0 || length%2 != 0 {
+		return nil, 0, errors.New("empty working folder")
 	}
-	var pp windows.RTL_USER_PROCESS_PARAMETERS
-	if err := windows.ReadProcessMemory(h, uintptr(unsafe.Pointer(peb.ProcessParameters)),
-		(*byte)(unsafe.Pointer(&pp)), unsafe.Sizeof(pp), &n); err != nil {
-		return "", err
-	}
-	us := pp.CurrentDirectory.DosPath
-	if us.Length == 0 || us.Buffer == nil {
-		return "", errors.New("empty working folder")
-	}
-	buf := make([]uint16, us.Length/2)
-	if err := windows.ReadProcessMemory(h, uintptr(unsafe.Pointer(us.Buffer)),
-		(*byte)(unsafe.Pointer(&buf[0])), uintptr(us.Length), &n); err != nil {
-		return "", err
-	}
-	return windows.UTF16ToString(buf), nil
+	buf := make([]uint16, length/2)
+	return buf, uintptr(len(buf)) * 2, nil
 }
 
 // Offsets in the 32-bit structures of a 32-bit process, which a 64-bit program
@@ -308,4 +311,59 @@ func ntErr(err error) error {
 		return syscall.Errno(st.Errno())
 	}
 	return err
+}
+
+// Offsets in the 64-bit structures of a 64-bit process: PEB.ProcessParameters,
+// and in RTL_USER_PROCESS_PARAMETERS the UNICODE_STRING of CurrentDirectory.DosPath
+// (Length and MaximumLength as 16-bit numbers, four bytes of padding, then the
+// 64-bit buffer address). A test checks them against the structures in x/sys.
+const (
+	peb64ProcessParameters = 0x20
+	pp64CurrentDirectory   = 0x38
+	pp64Size               = pp64CurrentDirectory + 16
+)
+
+// folder64 reads the working folder from the 64-bit PEB at peb, through read.
+func folder64(peb uintptr, read func(addr uintptr, buf []byte) error) (string, error) {
+	var word [8]byte
+	if err := read(peb+peb64ProcessParameters, word[:]); err != nil {
+		return "", err
+	}
+	params := uintptr(binary.LittleEndian.Uint64(word[:]))
+	if params == 0 {
+		return "", errors.New("no process parameters")
+	}
+	var block [pp64Size]byte
+	if err := read(params, block[:]); err != nil {
+		return "", err
+	}
+	length := binary.LittleEndian.Uint16(block[pp64CurrentDirectory:])
+	addr := uintptr(binary.LittleEndian.Uint64(block[pp64CurrentDirectory+8:]))
+	if addr == 0 {
+		return "", errors.New("empty working folder")
+	}
+	buf, size, err := cwdBuffer(length)
+	if err != nil {
+		return "", err
+	}
+	raw := make([]byte, size) // exactly the bytes of buf
+	if err := read(addr, raw); err != nil {
+		return "", err
+	}
+	for i := range buf {
+		buf[i] = binary.LittleEndian.Uint16(raw[2*i:])
+	}
+	return windows.UTF16ToString(buf), nil
+}
+
+// processBasicInfo is PROCESS_BASIC_INFORMATION with every address as a plain
+// number. The one in x/sys types PebBaseAddress as a pointer, but it is an
+// address in another process, which Go must not treat as one of its own.
+type processBasicInfo struct {
+	ExitStatus                   int32
+	PebBaseAddress               uintptr
+	AffinityMask                 uintptr
+	BasePriority                 int32
+	UniqueProcessID              uintptr
+	InheritedFromUniqueProcessID uintptr
 }

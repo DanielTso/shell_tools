@@ -475,7 +475,7 @@ func (m model) onConfirmKey(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.stopping, m.quitAsked = true, false
 		m.stopName, m.stopID = c.name, c.id
 		m.record = &stopRecord{} // each stop has its own, so an older result cannot land in this one
-		m.setStatus(fmt.Sprintf("Stopping %s...", who(c.name, c.id.PID)), false)
+		m.setStatus(nameAfter(fmt.Sprintf("Stopping PID %d: ", c.id.PID), c.name, max(m.width, 40)-1, "..."), false)
 		return m, m.stopCmd(c.id, c.name)
 	case ui.No:
 		m.confirm = nil
@@ -500,8 +500,10 @@ func (m model) openConfirm() (tea.Model, tea.Cmd) {
 	}
 	lines = append(lines, "This is a hard stop: the program gets no chance to save its work.")
 	m.confirm = &confirmState{
-		Confirm: ui.Confirm{Title: fmt.Sprintf("Stop %s?", who(r.Process, r.PID)), Lines: lines},
-		shown:   shown{row: keyOfRow(r), id: r.id, name: r.Process},
+		Confirm: ui.Confirm{Compose: func(width int) (string, []string) {
+			return nameAfter(fmt.Sprintf("Stop PID %d: ", r.PID), r.Process, width, "?"), lines
+		}},
+		shown: shown{row: keyOfRow(r), id: r.id, name: r.Process},
 	}
 	return m, nil
 }
@@ -515,9 +517,12 @@ func rowWhere(r Row) string {
 	return r.Where
 }
 
+// The PID comes before the column that holds the program's name. A name can be
+// drawn narrower or wider than it is counted, and can look like a column of its
+// own; behind the PID it cannot move it or take its place under the heading.
 var tableCols = []ui.Column{
-	{Title: "PROCESS", Min: 7},
 	{Title: "PID", Min: 5, DropBelow: 60},
+	{Title: "PROCESS", Min: 7},
 	{Title: "HOW", Min: 14, DropBelow: 50},
 	{Title: "WHERE", Min: 12, Flex: true},
 }
@@ -525,7 +530,7 @@ var tableCols = []ui.Column{
 func (m model) tableRows() [][]string {
 	out := make([][]string, len(m.rows))
 	for i, r := range m.rows {
-		out[i] = []string{r.Process, fmt.Sprint(r.PID), string(r.How), rowWhere(r)}
+		out[i] = []string{fmt.Sprint(r.PID), r.Process, string(r.How), rowWhere(r)}
 	}
 	return out
 }
@@ -732,16 +737,11 @@ func wrapText(s string, w int) []string {
 		lead = " "
 	}
 	for _, word := range strings.Fields(s) {
-		for lipgloss.Width(word) > w {
+		for ww := lipgloss.Width(word); word != "" && ww > w; { // each piece is measured once; never loop on nothing
 			flush()
-			cut := []rune(word)
-			n := 0
-			for n < len(cut) && lipgloss.Width(string(cut[:n+1])) <= w {
-				n++
-			}
-			n = max(n, 1)
-			out = append(out, string(cut[:n]))
-			word = string(cut[n:])
+			head, rest, hw := ui.Split(word, w)
+			out = append(out, head)
+			word, ww = rest, ww-hw
 		}
 		switch {
 		case cur == "":
@@ -767,15 +767,15 @@ func hardWrap(s string, w int) []string {
 	s = ui.Clean(s)
 	w = max(w, 1)
 	var out []string
-	cur := ""
-	for _, r := range s {
-		if lipgloss.Width(cur+string(r)) > w && cur != "" {
-			out = append(out, cur)
-			cur = ""
-		}
-		cur += string(r)
+	for s != "" {
+		var head string
+		head, s, _ = ui.Split(s, w)
+		out = append(out, head)
 	}
-	return append(out, cur)
+	if out == nil {
+		out = []string{""}
+	}
+	return out
 }
 
 func (m model) helpLines(w int) []string {
@@ -833,7 +833,7 @@ func (m model) detailLines(w, h int) []string {
 	}
 	dim := func(s string) string { return m.th.Dim.Render(s) }
 	var out []string
-	out = append(out, m.th.Header.Render(fmt.Sprintf(" %s  PID %d", ui.Clean(r.Process), r.PID)), "")
+	out = append(out, m.th.Header.Render(fmt.Sprintf(" PID %d  %s", r.PID, ui.Clean(r.Process))), "")
 	kv := func(label, value string) {
 		if w < 40 { // too narrow for two columns: the label gets its own line
 			out = append(out, dim(" "+label+":"))
@@ -891,11 +891,19 @@ func runTUI(a app, t Target) int {
 	return finishTUI(a, final, err)
 }
 
+// psQuoteDoubler doubles every character that PowerShell reads as a single
+// quote: the ASCII one and the four typographic ones. Doubling only ' would let
+// a folder name that holds U+2019 end the string and add commands.
+var psQuoteDoubler = strings.NewReplacer(
+	"'", "''", "\u2018", "\u2018\u2018", "\u2019", "\u2019\u2019",
+	"\u201a", "\u201a\u201a", "\u201b", "\u201b\u201b",
+)
+
 // psQuote writes path so that it can be pasted into PowerShell: in single
-// quotes, which expand nothing, with each ' doubled. The text is cleaned first,
-// so that no control character comes with it.
+// quotes, which expand nothing, with each quote character doubled. The text is
+// cleaned first, so that no control character comes with it.
 func psQuote(path string) string {
-	return "'" + strings.ReplaceAll(ui.Clean(path), "'", "''") + "'"
+	return "'" + psQuoteDoubler.Replace(ui.Clean(path)) + "'"
 }
 
 // finishTUI runs after the terminal is restored and gives the exit code.

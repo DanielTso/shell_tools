@@ -39,7 +39,7 @@ func openAndCancel(t *testing.T, s *session, shop, neighbour *server) {
 	port := strconv.Itoa(shop.port)
 	s.waitFor("the row of the dummy server", port, exeName(), strconv.Itoa(shop.pid))
 	s.press(keyEnter)
-	s.waitFor("the stop confirmation", "Stop "+exeName()+" (PID "+strconv.Itoa(shop.pid)+") holding port "+port+"?", "hard stop", "y = yes")
+	s.waitFor("the stop confirmation", "Stop PID "+strconv.Itoa(shop.pid)+" on port "+port+": "+exeName()+"?", "hard stop", "y = yes")
 	s.press(keyEnter) // Enter must cancel
 	s.waitGone("the confirmation to close", "y = yes")
 	s.settle()
@@ -78,7 +78,7 @@ func TestPortreaperStopsOnlyWhatWasConfirmed(t *testing.T) {
 
 	port := strconv.Itoa(shop.port)
 	s.press(keyEnter)
-	s.waitFor("the stop confirmation again", "Stop "+exeName()+" (PID "+strconv.Itoa(shop.pid)+") holding port "+port+"?", "y = yes")
+	s.waitFor("the stop confirmation again", "Stop PID "+strconv.Itoa(shop.pid)+" on port "+port+": "+exeName()+"?", "y = yes")
 	s.press("y")
 	shop.waitEnded(t)
 	if !nb.running() || !nb.answers() {

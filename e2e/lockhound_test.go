@@ -31,7 +31,7 @@ func lockhoundOpenAndCancel(t *testing.T, s *session, shop, nb *server) {
 	pid := strconv.Itoa(shop.pid)
 	s.waitFor("the dummy server as a holder", exeName(), pid)
 	s.press("x")
-	s.waitFor("the stop question", "Stop "+exeName()+" (PID "+pid+")?", "hard stop", "y = yes")
+	s.waitFor("the stop question", "Stop PID "+pid+": "+exeName()+"?", "hard stop", "y = yes")
 	s.press(keyEsc)
 	s.waitGone("the question to close", "y = yes")
 	s.settle()
@@ -69,7 +69,7 @@ func TestLockhoundStopsOnlyTheConfirmedHolder(t *testing.T) {
 
 	pid := strconv.Itoa(shop.pid)
 	s.press("x")
-	s.waitFor("the stop question again", "Stop "+exeName()+" (PID "+pid+")?", "y = yes")
+	s.waitFor("the stop question again", "Stop PID "+pid+": "+exeName()+"?", "y = yes")
 	s.press("y")
 	shop.waitEnded(t)
 	if !nb.running() || !nb.answers() {

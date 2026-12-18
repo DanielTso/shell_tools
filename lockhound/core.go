@@ -151,7 +151,7 @@ func Resolve(h locks.Holder, path string, ps Processes, env Env) (Finding, bool)
 func judge(f *Finding, ps Processes, env Env, unknownStart bool) {
 	in := f.Proc
 	cerr := ps.CanTerminate(in.PID)
-	who := fmt.Sprintf("%s, PID %d", in.Name, in.PID)
+	who := fmt.Sprintf("PID %d, %s", in.PID, in.Name)
 	f.System = len(in.Services) > 0 ||
 		errors.Is(cerr, winproc.ErrProtected) ||
 		underDir(in.Path, env.WindowsDir) ||

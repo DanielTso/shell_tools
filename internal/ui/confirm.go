@@ -20,6 +20,11 @@ const (
 type Confirm struct {
 	Title string
 	Lines []string
+	// Compose, when set, builds the title and lines for the width the question
+	// is drawn at, and Title and Lines are not used. A tool uses it to cut text
+	// that came from other programs to a share of the width, so that the PID and
+	// the other words it wrote itself stay on the screen.
+	Compose func(width int) (title string, lines []string)
 }
 
 // Key turns a key press into a result. Only y or Y is Yes, with or without
@@ -40,8 +45,12 @@ func (c Confirm) Key(k tea.KeyPressMsg) ConfirmResult {
 // View draws the question. Lines are cleaned and cut to width.
 func (c Confirm) View(width int, th Theme) string {
 	width = max(width, 1)
-	out := []string{th.Danger.Render(cut(Clean(c.Title), width)), ""}
-	for _, l := range c.Lines {
+	title, lines := c.Title, c.Lines
+	if c.Compose != nil {
+		title, lines = c.Compose(width)
+	}
+	out := []string{th.Danger.Render(cut(Clean(title), width)), ""}
+	for _, l := range lines {
 		out = append(out, cut(Clean(l), width))
 	}
 	out = append(out, "", th.Warn.Render(cut("y = yes     Enter, n or Esc = no (default)", width)))

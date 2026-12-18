@@ -159,7 +159,7 @@ func TestTUIShowsRowsAfterAScan(t *testing.T) {
 			t.Errorf("view lacks %q:\n%s", want, v)
 		}
 	}
-	if !strings.Contains(v, ">node") {
+	if !strings.Contains(v, ">10 ") {
 		t.Errorf("first row not marked:\n%s", v)
 	}
 	if rowPIDs(m) != "10/work 10/file 11/file" {
@@ -306,7 +306,7 @@ func TestTUIEnterOpensDetailsAndStopsNothing(t *testing.T) {
 		t.Fatal("Enter did not open the details")
 	}
 	v := view(m)
-	for _, want := range []string{"node  PID 10", "Started", "Program", `C:\Program Files\node.exe`, "Command line", "node --serve", "Working folder", "How", "file open", "Holds:", `.next\trace`} {
+	for _, want := range []string{" PID 10  node", "Started", "Program", `C:\Program Files\node.exe`, "Command line", "node --serve", "Working folder", "How", "file open", "Holds:", `.next\trace`} {
 		if !strings.Contains(v, want) {
 			t.Errorf("details lack %q:\n%s", want, v)
 		}
@@ -353,7 +353,7 @@ func TestTUIXThenEnterStopsNothing(t *testing.T) {
 		t.Fatal("x did not open the confirmation")
 	}
 	v := view(m)
-	if !strings.Contains(v, "Stop node (PID 10)?") || !strings.Contains(v, "hard stop") || !strings.Contains(v, "default") {
+	if !strings.Contains(v, "Stop PID 10: node?") || !strings.Contains(v, "hard stop") || !strings.Contains(v, "default") {
 		t.Errorf("confirmation:\n%s", v)
 	}
 	m, cmd := send(t, m, press("enter"))
@@ -388,14 +388,14 @@ func TestTUIYStopsExactlyTheRowShown(t *testing.T) {
 	if cmd == nil || !m.stopping {
 		t.Fatal("y did not start stopping")
 	}
-	if !strings.Contains(view(m), "Stopping OneDrive (PID 11)") {
+	if !strings.Contains(view(m), "Stopping PID 11: OneDrive") {
 		t.Errorf("no progress:\n%s", view(m))
 	}
 	m = pump(t, m, cmd)
 	if len(rec.stopped) != 1 || rec.stopped[0].PID != want.PID || !rec.stopped[0].Started.Equal(want.Started) {
 		t.Fatalf("stopped %+v, want %+v", rec.stopped, want)
 	}
-	if m.stopping || !strings.Contains(m.status, "Stopped OneDrive (PID 11).") || m.statusWarn {
+	if m.stopping || !strings.Contains(m.status, "Stopped PID 11 (OneDrive).") || m.statusWarn {
 		t.Errorf("status %q warn %v stopping %v", m.status, m.statusWarn, m.stopping)
 	}
 }
@@ -460,7 +460,7 @@ func TestTUIRowDisappearingClosesTheConfirmation(t *testing.T) {
 	if m.confirm != nil {
 		t.Fatal("the confirmation stayed open for a row that is gone")
 	}
-	if !strings.Contains(view(m), "node (PID 10) no longer holds this path.") {
+	if !strings.Contains(view(m), "PID 10 (node) no longer holds this path.") {
 		t.Errorf("no explanation:\n%s", view(m))
 	}
 	m, _ = send(t, m, press("y"))
@@ -479,7 +479,7 @@ func TestTUIRowDisappearingClosesTheDetails(t *testing.T) {
 	}
 	src.holdFile(root + `\package-lock.json`)
 	m = tick(t, m)
-	if m.details != nil || !strings.Contains(view(m), "OneDrive (PID 11) no longer holds this path.") {
+	if m.details != nil || !strings.Contains(view(m), "PID 11 (OneDrive) no longer holds this path.") {
 		t.Errorf("details %v:\n%s", m.details, view(m))
 	}
 }
@@ -495,7 +495,7 @@ func TestTUISelectionFollowsTheProcess(t *testing.T) {
 	if rowPIDs(m) != "12/file 10/work 10/file 11/file" || m.rows[m.sel].PID != 11 {
 		t.Fatalf("rows %s selected %d", rowPIDs(m), m.rows[m.sel].PID)
 	}
-	if !strings.Contains(view(m), ">OneDrive") {
+	if !strings.Contains(view(m), ">11 ") {
 		t.Errorf("marker not on OneDrive:\n%s", view(m))
 	}
 	// When the selected row goes, the nearest one is selected.
@@ -533,7 +533,7 @@ func TestTUIAProcessThatEndedIsNotBroughtBack(t *testing.T) {
 	m, _ = send(t, m, press("x"))
 	m, cmd := send(t, m, press("y"))
 	m = pump(t, m, cmd)
-	if !strings.Contains(m.status, "node (PID 10) had already ended.") || strings.Contains(m.status, "Stopped") || m.statusWarn {
+	if !strings.Contains(m.status, "PID 10 (node) had already ended.") || strings.Contains(m.status, "Stopped") || m.statusWarn {
 		t.Errorf("status %q", m.status)
 	}
 	if strings.Contains(rowPIDs(m), "10/") {
@@ -1166,9 +1166,9 @@ func TestFinishTUI(t *testing.T) {
 		code int
 		want string
 	}{
-		{"result: stopped", nil, 0, "Stopped node (PID 21840)."},
-		{"result: already ended", winproc.ErrGone, 0, "node (PID 21840) had already ended."},
-		{"result: failed", errors.New("boom"), 1, "Could not stop node (PID 21840): boom"},
+		{"result: stopped", nil, 0, "Stopped PID 21840 (node)."},
+		{"result: already ended", winproc.ErrGone, 0, "PID 21840 (node) had already ended."},
+		{"result: failed", errors.New("boom"), 1, "Could not stop PID 21840 (node): boom"},
 		{"result: needs admin", winproc.ErrNeedsAdmin, 1, "administrator terminal"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -1184,7 +1184,7 @@ func TestFinishTUI(t *testing.T) {
 	t.Run("no result", func(t *testing.T) {
 		a, errb := newApp()
 		code := finishTUI(a, stopping(nil), nil)
-		want := `lockhound: you quit, but the stop of node (PID 21840) had not finished, so it may not have worked. Check with: lockhound 'C:\path'` + "\n"
+		want := `lockhound: you quit, but the stop of PID 21840 (node) had not finished, so it may not have worked. Check with: lockhound 'C:\path'` + "\n"
 		if code != 1 || errb.String() != want {
 			t.Errorf("exit %d stderr %q", code, errb)
 		}
@@ -1202,7 +1202,7 @@ func TestFinishTUI(t *testing.T) {
 		m, _ = send(t, m, press("x"))
 		m, cmd := send(t, m, press("y"))
 		m = pump(t, m, cmd) // stop 1 finishes and is delivered
-		if m.stopping || !strings.Contains(m.status, "Stopped node (PID 10).") {
+		if m.stopping || !strings.Contains(m.status, "Stopped PID 10 (node).") {
 			t.Fatalf("stop 1: stopping %v status %q", m.stopping, m.status)
 		}
 		m, _ = send(t, m, press("down")) // OneDrive
@@ -1220,7 +1220,7 @@ func TestFinishTUI(t *testing.T) {
 		a, errb := newApp()
 		code := finishTUI(a, m, nil)
 		e := errb.String()
-		if code != 1 || !strings.Contains(e, "had not finished") || !strings.Contains(e, "OneDrive (PID 11)") || strings.Contains(e, "Stopped") || strings.Contains(e, "node") {
+		if code != 1 || !strings.Contains(e, "had not finished") || !strings.Contains(e, "PID 11 (OneDrive)") || strings.Contains(e, "Stopped") || strings.Contains(e, "node") {
 			t.Errorf("exit %d stderr %q", code, e)
 		}
 	})
@@ -1238,7 +1238,7 @@ func TestFinishTUIPrintsTheResultWhenItArrivedJustBeforeTheQuit(t *testing.T) {
 	}
 	var errb strings.Builder
 	code := finishTUI(app{out: io.Discard, err: &errb}, m, nil)
-	if e := errb.String(); code != 0 || !strings.Contains(e, "Stopped node (PID 10).") || strings.Contains(e, "had not finished") {
+	if e := errb.String(); code != 0 || !strings.Contains(e, "Stopped PID 10 (node).") || strings.Contains(e, "had not finished") {
 		t.Errorf("exit %d stderr %q", code, e)
 	}
 }
@@ -1249,6 +1249,9 @@ func TestFinishTUIHintSurvivesPastingIntoPowerShell(t *testing.T) {
 		`C:\$HOME\"a" b`:    `lockhound 'C:\$HOME\"a" b'`,
 		`C:\x` + "\x1b[2Jy": `lockhound 'C:\xy'`,
 		`C:\a;b&c`:          `lockhound 'C:\a;b&c'`,
+		// PowerShell ends a single-quoted string at any of its five quote characters.
+		"C:\\x\u2019;calc;\u2019":    "lockhound 'C:\\x\u2019\u2019;calc;\u2019\u2019'",
+		"C:\\a\u2018b\u201ac\u201bd": "lockhound 'C:\\a\u2018\u2018b\u201a\u201ac\u201b\u201bd'",
 	} {
 		m := model{stopping: true, stopName: "node", stopID: winproc.ID{PID: 1}, t: Target{Path: path}, record: &stopRecord{}}
 		var errb strings.Builder
@@ -1395,7 +1398,7 @@ func TestRealProgramTwoCtrlCQuitsWhileTheStopIsBlocked(t *testing.T) {
 	if code := finishTUI(app{out: io.Discard, err: &errb}, r.m, r.err); code != 1 {
 		t.Errorf("exit %d", code)
 	}
-	if e := errb.String(); strings.Count(e, "\n") != 1 || !strings.Contains(e, "had not finished") || !strings.Contains(e, "node (PID 10)") || !strings.Contains(e, `lockhound '`+root+`'`) {
+	if e := errb.String(); strings.Count(e, "\n") != 1 || !strings.Contains(e, "had not finished") || !strings.Contains(e, "PID 10 (node)") || !strings.Contains(e, `lockhound '`+root+`'`) {
 		t.Errorf("stderr %q", e)
 	}
 }

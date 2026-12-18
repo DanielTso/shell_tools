@@ -19,11 +19,11 @@ func TestStopStatus(t *testing.T) {
 		want []string // pieces the text must contain, in order
 		warn bool
 	}{
-		{"stopped", nil, []string{"Stopped node (PID 21840)."}, false},
-		{"already ended", fmt.Errorf("%w", winproc.ErrGone), []string{"node (PID 21840) had already ended."}, false},
+		{"stopped", nil, []string{"Stopped PID 21840 (node)."}, false},
+		{"already ended", fmt.Errorf("%w", winproc.ErrGone), []string{"PID 21840 (node) had already ended."}, false},
 		{"changed", fmt.Errorf("%w (PID 21840)", winproc.ErrChanged), []string{"PID 21840 now belongs to another program. Nothing was stopped."}, true},
-		{"needs admin", fmt.Errorf("%w (PID 21840)", winproc.ErrNeedsAdmin), []string{"Cannot stop node (PID 21840): ", "administrator terminal", "start lockhound there"}, true},
-		{"other", errors.New("PID 21840 did not end within 3s"), []string{"Could not stop node (PID 21840): ", "did not end within 3s"}, true},
+		{"needs admin", fmt.Errorf("%w (PID 21840)", winproc.ErrNeedsAdmin), []string{"Cannot stop PID 21840 (node): ", "administrator terminal", "start lockhound there"}, true},
+		{"other", errors.New("PID 21840 did not end within 3s"), []string{"Could not stop PID 21840 (node): ", "did not end within 3s"}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			text, warn := stopStatus(stopDoneMsg{name: "node", id: id, err: c.err})
@@ -64,13 +64,13 @@ func TestRefusalText(t *testing.T) {
 		row  Row
 		want []string
 	}{
-		{"service", row(fmt.Errorf("%w: x", winproc.ErrService), "Dnscache", "Other"), []string{"node (PID 21840)", "Windows service", "Dnscache, Other", "cannot be stopped"}},
-		{"protected", row(winproc.ErrProtected), []string{"node (PID 21840)", "Windows system process", "cannot be stopped"}},
+		{"service", row(fmt.Errorf("%w: x", winproc.ErrService), "Dnscache", "Other"), []string{"PID 21840 (node)", "Windows service", "Dnscache, Other", "cannot be stopped"}},
+		{"protected", row(winproc.ErrProtected), []string{"PID 21840 (node)", "Windows system process", "cannot be stopped"}},
 		{"system", row(fmt.Errorf("%w (node, PID 21840)", errSystem)), []string{"Windows system process", "cannot be stopped"}},
 		{"own parent", row(winproc.ErrOwnAncestor), []string{"this program or one of its parents", "cannot be stopped"}},
-		{"needs admin", row(winproc.ErrNeedsAdmin), []string{"Cannot stop node (PID 21840)", "administrator terminal", "start lockhound there"}},
+		{"needs admin", row(winproc.ErrNeedsAdmin), []string{"Cannot stop PID 21840 (node)", "administrator terminal", "start lockhound there"}},
 		{"gone", row(winproc.ErrGone), []string{"already ended"}},
-		{"other", row(errors.New("odd")), []string{"Cannot stop node (PID 21840)", "odd"}},
+		{"other", row(errors.New("odd")), []string{"Cannot stop PID 21840 (node)", "odd"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			got := refusalText(c.row)
