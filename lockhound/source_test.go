@@ -485,20 +485,31 @@ func TestLiveJunctionInsideTheTargetLeadingOutsideIsNotListed(t *testing.T) {
 	}
 }
 
-// spyOpener replaces the function that opens a path to learn its true path.
+// spyOpener records the path of every part that real walks open, other than a
+// link, which is only read.
 func spyOpener(t *testing.T) *[]string {
 	t.Helper()
 	var opened []string
 	var mu sync.Mutex
-	old := finalPathOf
-	finalPathOf = func(path string) (string, uint32, bool) {
+	old := onHandleOpen
+	onHandleOpen = func(path string) {
 		mu.Lock()
 		opened = append(opened, path)
 		mu.Unlock()
-		return old(path)
+		old(path)
 	}
-	t.Cleanup(func() { finalPathOf = old })
+	t.Cleanup(func() { onHandleOpen = old })
 	return &opened
+}
+
+// openedAtOrBelow gives the first of opened that is path or inside it, or "".
+func openedAtOrBelow(opened []string, path string) string {
+	for _, p := range opened {
+		if _, ok := Inside(path, p); ok {
+			return p
+		}
+	}
+	return ""
 }
 
 func setOffline(t *testing.T, path string) {
@@ -534,28 +545,23 @@ func TestAnOnlineOnlyTargetIsNeverOpened(t *testing.T) {
 	if got := newWinSource().Canonical(dir); !strings.EqualFold(got, dir) {
 		t.Errorf("Canonical gave %q", got)
 	}
-	if len(*opened) != 0 {
-		t.Fatalf("online-only paths were opened: %q", *opened)
+	for _, p := range []string{file, dir} {
+		if o := openedAtOrBelow(*opened, p); o != "" {
+			t.Fatalf("an online-only path was opened: %q", *opened)
+		}
 	}
 	// The spy does see an ordinary path, so it would have noticed.
-	if _, err := ResolveTarget(root); err != nil || len(*opened) == 0 {
+	if _, err := ResolveTarget(root); err != nil || openedAtOrBelow(*opened, root) == "" {
 		t.Errorf("the spy saw nothing for an ordinary folder: %v %v", *opened, err)
 	}
 }
 
-// Below an online-only folder nothing may be asked about: not the attributes, and
-// not the long name, which Windows reads by listing folders.
-func TestResolveTargetBelowAnOnlineOnlyFolderAsksAboutNothingBelowIt(t *testing.T) {
+// Below an online-only folder nothing may be opened or looked up, and the
+// online-only folder itself is looked up in its parent's listing and not opened.
+func TestResolveTargetBelowAnOnlineOnlyFolderOpensNothingAtOrBelowIt(t *testing.T) {
 	root := tempRoot(t)
 	cloud := offlineFolder(t, root, "cloud")
 	file := writeFile(t, filepath.Join(cloud, "sub", "inner.txt"))
-	var asked []string
-	old := queryAttributes
-	queryAttributes = func(p string) (uint32, error) {
-		asked = append(asked, p)
-		return old(p)
-	}
-	t.Cleanup(func() { queryAttributes = old })
 	opened := spyOpener(t)
 
 	got, err := ResolveTarget(file)
@@ -565,35 +571,28 @@ func TestResolveTargetBelowAnOnlineOnlyFolderAsksAboutNothingBelowIt(t *testing.
 	if !strings.EqualFold(got.Path, file) {
 		t.Errorf("path %q, want %q", got.Path, file)
 	}
-	for _, p := range asked {
-		if len(p) > len(cloud) && strings.EqualFold(p[:len(cloud)], cloud) {
-			t.Errorf("asked about %q, below an online-only folder", p)
-		}
+	if p := openedAtOrBelow(*opened, cloud); p != "" {
+		t.Errorf("opened %q, at or below an online-only folder", p)
 	}
-	if len(*opened) != 0 {
-		t.Errorf("opened %q", *opened)
+	if openedAtOrBelow(*opened, root) == "" {
+		t.Error("the spy saw nothing above the online-only folder")
 	}
 }
 
-func TestResolveTargetUsesTheAttributesOfTheWalk(t *testing.T) {
+// Each part of a path is opened once and nothing is opened again by its name.
+func TestResolveTargetOpensEachPartOnce(t *testing.T) {
 	root := tempRoot(t)
-	file := writeFile(t, filepath.Join(root, "a.txt"))
-	dir := filepath.Join(root, "d")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
+	file := writeFile(t, filepath.Join(root, "d", "a.txt"))
+	opened := spyOpener(t)
+	if got, err := ResolveTarget(file); err != nil || got.Folder || got.Path != file {
+		t.Fatalf("%+v %v", got, err)
 	}
-	n := 0
-	old := queryAttributes
-	queryAttributes = func(p string) (uint32, error) { n++; return old(p) }
-	t.Cleanup(func() { queryAttributes = old })
-	for p, folder := range map[string]bool{file: false, dir: true} {
-		if got, err := ResolveTarget(p); err != nil || got.Folder != folder {
-			t.Errorf("%s: %+v %v", p, got, err)
+	seen := map[string]bool{}
+	for _, p := range *opened {
+		if seen[strings.ToLower(p)] {
+			t.Errorf("%q was opened twice: %q", p, *opened)
 		}
-	}
-	// Once for the online-only check of the true path, and none for the path that was walked.
-	if n > 2 {
-		t.Errorf("%d attribute reads for two targets", n)
+		seen[strings.ToLower(p)] = true
 	}
 }
 

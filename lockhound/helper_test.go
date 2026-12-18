@@ -173,7 +173,7 @@ func writeFile(t *testing.T, path string) string {
 func mkJunction(t *testing.T, link, target string) {
 	t.Helper()
 	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
-		t.Skipf("cannot make a junction: %v: %s", err, out)
+		t.Fatalf("cannot make a junction: %v: %s", err, out) // a junction needs no privilege, so this is a failure
 	}
 	t.Cleanup(func() { os.Remove(link) })
 }

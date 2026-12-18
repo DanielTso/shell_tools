@@ -116,9 +116,6 @@ func (s *winSource) ReadDir(dir string) ([]Entry, error) {
 	}
 }
 
-// queryAttributes is attributes. A variable so that a test can see what is asked.
-var queryAttributes = attributes
-
 // attributes reads the attributes of path without opening it.
 func attributes(path string) (uint32, error) {
 	p, err := windows.UTF16PtrFromString(extended(path))
@@ -201,59 +198,14 @@ func canonicalFolder(fs pathFS, folder string) string {
 	case r.Online:
 		return r.Path
 	}
-	final, _, ok := finalPathOf(r.Path)
+	final := r.True
 	switch {
-	case !ok:
-		return r.Path // no link is left in it, only the letter case or a short name may differ
+	case final == "":
+		return r.Path // Windows could not say; no link is left in it, only the letter case may differ
 	case isNetworkPath(final):
 		return networkFolder
 	}
 	return final
-}
-
-// finalPathOf is finalPath. A variable so that a test can see what is opened.
-var finalPathOf = finalPath
-
-// finalPath opens path with no access to its contents and asks Windows for its
-// true path, without \\?\. Opening with access 0 reads names and attributes
-// only. ok is false when it could not be opened or read.
-func finalPath(path string) (final string, attrs uint32, ok bool) {
-	p, err := windows.UTF16PtrFromString(extended(path))
-	if err != nil {
-		return "", 0, false
-	}
-	h, err := windows.CreateFile(p, 0,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
-		windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
-	if err != nil {
-		return "", 0, false
-	}
-	defer windows.CloseHandle(h)
-	buf := make([]uint16, 1024)
-	for try := 0; try < 3; try++ {
-		n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), 0)
-		if err != nil {
-			return "", 0, false
-		}
-		if int(n) < len(buf) {
-			final = windows.UTF16ToString(buf[:n])
-			break
-		}
-		buf = make([]uint16, n+1)
-	}
-	if final == "" {
-		return "", 0, false
-	}
-	if rest, found := strings.CutPrefix(final, `\\?\`); found && !strings.HasPrefix(strings.ToUpper(rest), `UNC\`) {
-		final = rest
-	}
-	var info windows.ByHandleFileInformation
-	if windows.GetFileInformationByHandle(h, &info) == nil {
-		attrs = info.FileAttributes
-	} else if a, err := attributes(final); err == nil {
-		attrs = a
-	}
-	return final, attrs, true
 }
 
 // ResolveTarget turns what was typed into a Target with a true absolute path.
@@ -287,36 +239,18 @@ func ResolveTarget(arg string) (Target, error) {
 		return Target{}, fmt.Errorf("cannot read %s: %w", abs, err)
 	}
 	if r.Online {
-		// Nothing below an online-only part is asked about, not even its long name:
-		// only the part itself is tidied, and what came after it is kept as given.
-		return Target{Path: tidy(r.Below) + r.Path[len(r.Below):], Folder: r.Folder(), OnlineOnly: true}, nil
+		// Nothing below an online-only part is looked at: the part itself is named in
+		// full, as its folder lists it, and what came after it is kept as given.
+		return Target{Path: r.Path, Folder: r.Folder(), OnlineOnly: true}, nil
 	}
-
-	t := Target{Path: r.Path, Folder: r.Folder()}
-	if final, fa, ok := finalPathOf(r.Path); ok { // case and short names are made true
-		if isNetworkPath(final) {
-			return Target{}, fmt.Errorf("%w: %s", errNetwork, final)
+	path := r.Path
+	if r.True != "" { // the true path of the handle: letter case and short names made true
+		if isNetworkPath(r.True) {
+			return Target{}, fmt.Errorf("%w: %s", errNetwork, r.True)
 		}
-		t = Target{Path: final, Folder: fa&windows.FILE_ATTRIBUTE_DIRECTORY != 0}
-		if a, err := queryAttributes(final); err == nil && a&onlineOnlyAttrs != 0 {
-			t.OnlineOnly = true
-		}
+		path = r.True
 	}
-	return t, nil
-}
-
-// tidy gives the long form of a path, without opening it.
-func tidy(path string) string {
-	in, err := windows.UTF16PtrFromString(extended(path))
-	if err != nil {
-		return path
-	}
-	buf := make([]uint16, 1024)
-	n, err := windows.GetLongPathName(in, &buf[0], uint32(len(buf)))
-	if err != nil || int(n) >= len(buf) {
-		return path
-	}
-	return strings.TrimPrefix(windows.UTF16ToString(buf[:n]), `\\?\`)
+	return Target{Path: path, Folder: r.Folder()}, nil
 }
 
 var _ Source = (*winSource)(nil)

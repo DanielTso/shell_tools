@@ -8,35 +8,55 @@ import (
 	"strings"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/DanielTso/shell_tools/internal/nolink"
 )
 
 // A symbolic link or junction in a path could lead to an online-only file, whose
 // opening may download it, or to the network, which may hang. So a path is never
-// opened to find out where it leads. It is read link by link instead: the name
-// of each part is looked up, and a link is read for what it points to without
-// following it. Only a path with no link left in it is opened afterwards.
+// opened to find out where it leads. It is walked part by part instead: each
+// part is looked up in the listing of the folder before it, which is open, and
+// opened relative to that folder without following. A link is read from its own
+// handle for what it points to. A part that is online-only is looked up and not
+// opened. Nothing is ever opened a second time by its name.
 
 // maxLinkHops is how many links are followed in one path before giving up.
 const maxLinkHops = 8
 
 var errLinkLoop = errors.New("too many links in the path, or a loop of links")
 
-// pathFS is what resolveLinks needs from the file system.
+// pathFS opens the start of a walk.
 type pathFS interface {
-	// entry gives the attributes and the reparse tag of a name, without opening
-	// what it may lead to. A link is described itself, and not followed.
-	entry(path string) (attrs, tag uint32, err error)
-	// readLink gives where a symbolic link or junction points, as stored, and
-	// whether a symbolic link is relative.
-	readLink(path string) (target string, relative bool, err error)
+	// root opens a drive (C:\) or a volume (\\?\Volume{...}\) the ordinary way.
+	root(root string) (pathNode, error)
+}
+
+// pathNode is one part of a path that has been looked at.
+type pathNode interface {
+	// child looks name up in this folder's own listing. A link is described
+	// from its own handle and not followed. An online-only child is described
+	// and not opened. Anything else is opened relative to this folder.
+	child(name string) (pathNode, error)
+	// name is the part's own long name, as its folder lists it. For a root, the
+	// root text.
+	name() string
+	info() (attrs, tag uint32)
+	// link gives where a link points, as stored. Only for a link.
+	link() (target string, relative bool, err error)
+	// truePath asks Windows for the path of the open handle. ok is false for a
+	// link, for an online-only part, and when Windows cannot say.
+	truePath() (path string, ok bool)
+	// close lets go of the handle. It may be called twice.
+	close()
 }
 
 // linkResult is what resolveLinks found.
 type linkResult struct {
-	Path   string // the path with every link replaced
+	Path   string // the path with every link replaced, in long names up to an online-only part
 	Attrs  uint32 // the attributes of its last part, read on the way: nothing has to ask again
 	Online bool   // a part is online-only, so nothing below it was looked at
 	Below  string // when Online: that part itself. Path is Below and what came after it
+	True   string // the true path from the handle of the last part; "" when it was not asked or not given
 }
 
 // Folder says whether the last part is a folder. It is not known for a path below an online-only part.
@@ -69,52 +89,63 @@ func followable(target string) bool {
 	return strings.HasPrefix(target, `\\?\Volume{`)
 }
 
+// walkLinks steps through path one open folder at a time. At each part the link
+// test comes first: a link that also carries the offline mark is a link. Only a
+// part that is not a link is tested for being online-only. At a link, what is
+// left of the path is walked below the link's target.
 func walkLinks(fs pathFS, path string, hops *int) (linkResult, error) {
-	root, parts, ok := splitRoot(path)
+	rootText, parts, ok := splitRoot(path)
 	if !ok {
 		return linkResult{}, fmt.Errorf("not an absolute path: %s", path)
 	}
-	cur, attrs := root, uint32(windows.FILE_ATTRIBUTE_DIRECTORY)
-	for i, part := range parts {
-		next := joinPath(cur, part)
-		a, tag, err := fs.entry(next)
-		if err != nil {
-			return linkResult{}, err
-		}
-		if a&onlineOnlyAttrs != 0 {
-			return linkResult{Path: joinPath(next, strings.Join(parts[i+1:], `\`)), Attrs: a, Online: true, Below: next}, nil
-		}
-		isLink := a&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 &&
-			(tag == windows.IO_REPARSE_TAG_SYMLINK || tag == windows.IO_REPARSE_TAG_MOUNT_POINT)
-		if !isLink {
-			cur, attrs = next, a
-			continue
-		}
-		if *hops++; *hops > maxLinkHops {
-			return linkResult{}, fmt.Errorf("%w: %s", errLinkLoop, path)
-		}
-		raw, relative, err := fs.readLink(next)
-		if err != nil {
-			return linkResult{}, fmt.Errorf("read the link %s: %w", next, err)
-		}
-		target := linkTarget(raw, cur, relative)
-		switch {
-		case isNetworkPath(target):
-			return linkResult{}, fmt.Errorf("%w: %s leads to %s", errNetwork, next, target)
-		case !followable(target):
-			return linkResult{}, fmt.Errorf("%w: %s leads to %s", errLinkTarget, next, target)
-		}
-		r, err := walkLinks(fs, target, hops)
-		if err != nil {
-			return linkResult{}, err
-		}
-		if r.Online {
-			r.Path = joinPath(r.Path, strings.Join(parts[i+1:], `\`))
-			return r, nil
-		}
-		cur, attrs = r.Path, r.Attrs
+	if len(rootText) == 3 && rootText[1] == ':' {
+		rootText = strings.ToUpper(rootText[:1]) + rootText[1:] // Windows writes a drive letter in upper case
 	}
-	return linkResult{Path: cur, Attrs: attrs}, nil
+	cur, err := fs.root(rootText)
+	if err != nil {
+		return linkResult{}, err
+	}
+	defer func() { cur.close() }() // cur changes as the walk goes down
+	curPath := rootText
+	for i, part := range parts {
+		next, err := cur.child(part)
+		if err != nil {
+			return linkResult{}, err
+		}
+		cur.close()
+		cur = next
+		a, tag := cur.info()
+		nextPath := joinPath(curPath, cur.name())
+		rest := strings.Join(parts[i+1:], `\`)
+		switch {
+		case nolink.IsLink(a, tag):
+			if *hops++; *hops > maxLinkHops {
+				return linkResult{}, fmt.Errorf("%w: %s", errLinkLoop, path)
+			}
+			raw, relative, err := cur.link()
+			if err != nil {
+				return linkResult{}, fmt.Errorf("read the link %s: %w", nextPath, err)
+			}
+			target := linkTarget(raw, curPath, relative)
+			switch {
+			case isNetworkPath(target):
+				return linkResult{}, fmt.Errorf("%w: %s leads to %s", errNetwork, nextPath, target)
+			case !followable(target):
+				return linkResult{}, fmt.Errorf("%w: %s leads to %s", errLinkTarget, nextPath, target)
+			}
+			cur.close()
+			return walkLinks(fs, joinPath(target, rest), hops)
+		case a&onlineOnlyAttrs != 0:
+			return linkResult{Path: joinPath(nextPath, rest), Attrs: a, Online: true, Below: nextPath}, nil
+		}
+		curPath = nextPath
+	}
+	attrs, _ := cur.info()
+	r := linkResult{Path: curPath, Attrs: attrs}
+	if p, ok := cur.truePath(); ok {
+		r.True = p
+	}
+	return r, nil
 }
 
 // splitRoot cuts an absolute path into its root (C:\ or \\?\Volume{...}\) and
@@ -219,47 +250,114 @@ func parseReparse(buf []byte) (target string, relative, ok bool) {
 	return windows.UTF16ToString(u), relative, true
 }
 
-// winLinks is the real file system.
+// onHandleOpen is called with the path of every part winLinks is about to open
+// for real, other than a link, which is only read from a handle to itself. A
+// test sets it to see that nothing online-only is opened.
+var onHandleOpen = func(path string) {}
+
+// winLinks is the real file system, through nolink.
 type winLinks struct{}
 
 var realLinks pathFS = winLinks{}
 
-func (winLinks) entry(path string) (uint32, uint32, error) {
-	p, err := windows.UTF16PtrFromString(extended(path))
+func (winLinks) root(root string) (pathNode, error) {
+	onHandleOpen(root)
+	h, err := nolink.OpenBase(root)
 	if err != nil {
-		return 0, 0, err
+		return nil, linkErr(err)
 	}
-	var d windows.Win32finddata
-	h, err := windows.FindFirstFile(p, &d)
+	info, err := h.Info()
 	if err != nil {
-		return 0, 0, err
+		h.Close()
+		return nil, err
 	}
-	windows.FindClose(h)
-	return d.FileAttributes, d.Reserved0, nil
+	return &winNode{h: h, nm: root, path: root, attrs: info.Attributes, tag: info.Tag}, nil
 }
 
-func (winLinks) readLink(path string) (string, bool, error) {
-	p, err := windows.UTF16PtrFromString(extended(path))
+// linkErr words nolink's errors the way ResolveTarget knows them. ErrNameMismatch
+// is not among them: a folder that answered for another name could not be read,
+// and that is not "it does not exist".
+func linkErr(err error) error {
+	switch {
+	case errors.Is(err, nolink.ErrNotFound):
+		return windows.ERROR_FILE_NOT_FOUND
+	case errors.Is(err, nolink.ErrBadName):
+		return windows.ERROR_INVALID_NAME
+	}
+	return err
+}
+
+// winNode is a part of a path. It owns a handle, except for an online-only part
+// and for a link, which are described and not opened.
+type winNode struct {
+	h      *nolink.Handle
+	nm     string // the long name
+	path   string // as walked, for onHandleOpen
+	attrs  uint32
+	tag    uint32
+	linked *nolink.LinkError
+}
+
+func (n *winNode) name() string { return n.nm }
+
+func (n *winNode) info() (uint32, uint32) { return n.attrs, n.tag }
+
+func (n *winNode) child(name string) (pathNode, error) {
+	if n.h == nil {
+		return nil, fmt.Errorf("%s has no open handle to look inside", n.path)
+	}
+	e, err := n.h.Entry(name)
 	if err != nil {
-		return "", false, err
+		return nil, linkErr(err)
 	}
-	// Opening with the reparse flag opens the link itself, not what it leads to,
-	// and asking for attributes only gives no access to any content.
-	h, err := windows.CreateFile(p, windows.FILE_READ_ATTRIBUTES,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
-		windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	path := joinPath(n.path, e.Name)
+	if !e.IsLink() && e.Attributes&onlineOnlyAttrs != 0 {
+		return &winNode{nm: e.Name, path: path, attrs: e.Attributes, tag: e.Tag}, nil
+	}
+	access := nolink.Look // attributes only: a file that somebody holds alone can still be looked at
+	if e.IsDir() && !e.IsLink() {
+		access = nolink.Read
+	}
+	if !e.IsLink() {
+		onHandleOpen(path) // a link is only read, from a handle to itself
+	}
+	h, err := n.h.Open(access, e.Name)
+	var le *nolink.LinkError
+	if errors.As(err, &le) {
+		return &winNode{nm: e.Name, path: path, attrs: le.Attributes, tag: le.Tag, linked: le}, nil
+	}
 	if err != nil {
-		return "", false, err
+		return nil, linkErr(err)
 	}
-	defer windows.CloseHandle(h)
-	buf := make([]byte, windows.MAXIMUM_REPARSE_DATA_BUFFER_SIZE)
-	var n uint32
-	if err := windows.DeviceIoControl(h, windows.FSCTL_GET_REPARSE_POINT, nil, 0, &buf[0], uint32(len(buf)), &n, nil); err != nil {
-		return "", false, err
+	info, err := h.Info()
+	if err != nil {
+		h.Close()
+		return nil, err
 	}
-	target, relative, ok := parseReparse(buf[:n])
-	if !ok {
+	return &winNode{h: h, nm: e.Name, path: path, attrs: info.Attributes, tag: info.Tag}, nil
+}
+
+func (n *winNode) link() (string, bool, error) {
+	if n.linked == nil {
 		return "", false, errors.New("not a symbolic link or junction")
 	}
-	return target, relative, nil
+	if n.linked.TargetErr != nil {
+		return "", false, n.linked.TargetErr
+	}
+	return n.linked.Target, n.linked.Relative, nil
+}
+
+func (n *winNode) truePath() (string, bool) {
+	if n.h == nil {
+		return "", false
+	}
+	p, err := n.h.FinalPath()
+	return p, err == nil && p != ""
+}
+
+func (n *winNode) close() {
+	if n.h != nil {
+		n.h.Close()
+		n.h = nil
+	}
 }

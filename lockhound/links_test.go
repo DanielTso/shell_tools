@@ -12,47 +12,116 @@ import (
 	"unicode/utf16"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/DanielTso/shell_tools/internal/nolink"
 )
 
-// fakeLinks is a small file system of entries and links. It records what was
-// read, so a test can see that nothing past an online-only folder was touched.
+// fakeLinks is a small file system of entries and links. It records every step
+// taken, so a test can see that nothing past an online-only folder was touched
+// and that every node was let go of.
 type fakeLinks struct {
 	entries map[string][2]uint32 // lower-case path -> attributes, reparse tag
+	names   map[string]string    // lower-case path -> the path as it is really written
 	links   map[string]string    // lower-case path -> the target as stored
 	rel     map[string]bool      // relative symlinks
-	asked   []string
-	read    []string
+	noTrue  map[string]bool      // lower-case paths that Windows cannot give a true path for
+
+	roots     []string // every root opened
+	children  []string // every child step, as the path it makes
+	linkReads []string
+	live      int // nodes with a handle that have not been closed
 }
 
 func newFakeLinks() *fakeLinks {
-	return &fakeLinks{entries: map[string][2]uint32{}, links: map[string]string{}, rel: map[string]bool{}}
+	return &fakeLinks{entries: map[string][2]uint32{}, names: map[string]string{}, links: map[string]string{},
+		rel: map[string]bool{}, noTrue: map[string]bool{}}
 }
 
-func (f *fakeLinks) dir(p string) { f.entries[lc(p)] = [2]uint32{windows.FILE_ATTRIBUTE_DIRECTORY, 0} }
+func (f *fakeLinks) set(p string, attrs, tag uint32) {
+	f.entries[lc(p)] = [2]uint32{attrs, tag}
+	f.names[lc(p)] = p
+}
+
+func (f *fakeLinks) dir(p string)  { f.set(p, windows.FILE_ATTRIBUTE_DIRECTORY, 0) }
+func (f *fakeLinks) file(p string) { f.set(p, windows.FILE_ATTRIBUTE_ARCHIVE, 0) }
 func (f *fakeLinks) offline(p string) {
-	f.entries[lc(p)] = [2]uint32{windows.FILE_ATTRIBUTE_DIRECTORY | windows.FILE_ATTRIBUTE_RECALL_ON_OPEN, 0}
+	f.set(p, windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_RECALL_ON_OPEN, 0)
 }
 func (f *fakeLinks) junction(p, target string) {
-	f.entries[lc(p)] = [2]uint32{windows.FILE_ATTRIBUTE_DIRECTORY | windows.FILE_ATTRIBUTE_REPARSE_POINT, windows.IO_REPARSE_TAG_MOUNT_POINT}
+	f.set(p, windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT, windows.IO_REPARSE_TAG_MOUNT_POINT)
 	f.links[lc(p)] = target
 }
 
-func (f *fakeLinks) entry(p string) (uint32, uint32, error) {
-	f.asked = append(f.asked, p)
-	e, ok := f.entries[lc(p)]
-	if !ok {
-		return 0, 0, windows.ERROR_FILE_NOT_FOUND
+// symlink is a symbolic link to a folder that also carries the offline mark.
+func (f *fakeLinks) offlineSymlink(p, target string) {
+	f.set(p, windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_OFFLINE, windows.IO_REPARSE_TAG_SYMLINK)
+	f.links[lc(p)] = target
+}
+
+type fakeNode struct {
+	f      *fakeLinks
+	path   string // really written
+	attrs  uint32
+	tag    uint32
+	handle bool
+	closed bool
+}
+
+func (f *fakeLinks) root(r string) (pathNode, error) {
+	f.roots = append(f.roots, r)
+	f.live++
+	return &fakeNode{f: f, path: r, attrs: windows.FILE_ATTRIBUTE_DIRECTORY, handle: true}, nil
+}
+
+func (n *fakeNode) child(name string) (pathNode, error) {
+	if !n.handle {
+		panic("a step was taken below a part that has no handle: " + n.path)
 	}
-	return e[0], e[1], nil
+	p := joinPath(n.path, name)
+	n.f.children = append(n.f.children, p)
+	e, ok := n.f.entries[lc(p)]
+	if !ok {
+		return nil, windows.ERROR_FILE_NOT_FOUND
+	}
+	real := n.f.names[lc(p)]
+	c := &fakeNode{f: n.f, path: joinPath(n.path, filepath.Base(real)), attrs: e[0], tag: e[1]}
+	c.handle = !nolink.IsLink(c.attrs, c.tag) && c.attrs&onlineOnlyAttrs == 0
+	if c.handle {
+		n.f.live++
+	}
+	return c, nil
 }
 
-func (f *fakeLinks) readLink(p string) (string, bool, error) {
-	f.read = append(f.read, p)
-	return f.links[lc(p)], f.rel[lc(p)], nil
+func (n *fakeNode) name() string {
+	if i := strings.LastIndexByte(n.path, '\\'); i >= 0 && i < len(n.path)-1 {
+		return n.path[i+1:]
+	}
+	return n.path
 }
 
-func (f *fakeLinks) wasAsked(p string) bool {
-	for _, a := range f.asked {
+func (n *fakeNode) info() (uint32, uint32) { return n.attrs, n.tag }
+
+func (n *fakeNode) link() (string, bool, error) {
+	n.f.linkReads = append(n.f.linkReads, n.path)
+	return n.f.links[lc(n.path)], n.f.rel[lc(n.path)], nil
+}
+
+func (n *fakeNode) truePath() (string, bool) {
+	if !n.handle || n.f.noTrue[lc(n.path)] {
+		return "", false
+	}
+	return n.path, true
+}
+
+func (n *fakeNode) close() {
+	if n.handle && !n.closed {
+		n.closed = true
+		n.f.live--
+	}
+}
+
+func (f *fakeLinks) wasStepped(p string) bool {
+	for _, a := range f.children {
 		if strings.EqualFold(a, p) {
 			return true
 		}
@@ -74,8 +143,8 @@ func TestResolveLinksLeavesAPlainPathAlone(t *testing.T) {
 	if err != nil || got != `C:\` {
 		t.Fatalf("root: %q %v", got, err)
 	}
-	if len(f.read) != 0 {
-		t.Errorf("read links: %q", f.read)
+	if len(f.linkReads) != 0 {
+		t.Errorf("read links: %q", f.linkReads)
 	}
 }
 
@@ -127,6 +196,9 @@ func TestResolveLinksStopsAtALoopOrALongChain(t *testing.T) {
 	if _, err := resolveLinks(g, `C:\work\la`); !errors.Is(err, errLinkLoop) {
 		t.Fatalf("long chain: %v", err)
 	}
+	if f.live != 0 || g.live != 0 {
+		t.Errorf("nodes left open: %d and %d", f.live, g.live)
+	}
 }
 
 func TestResolveLinksRefusesAnetworkTargetWithoutTouchingIt(t *testing.T) {
@@ -134,13 +206,19 @@ func TestResolveLinksRefusesAnetworkTargetWithoutTouchingIt(t *testing.T) {
 	f.dir(`C:\work`)
 	for _, target := range []string{`\??\UNC\server\share\x`, `\\server\share`, `\\?\UNC\server\share`} {
 		f.junction(`C:\work\net`, target)
-		f.asked, f.read = nil, nil
+		f.roots, f.children, f.linkReads = nil, nil, nil
 		if _, err := resolveLinks(f, `C:\work\net\inner`); !errors.Is(err, errNetwork) {
 			t.Errorf("%s: %v", target, err)
 		}
-		if len(f.asked) != 2 { // C:\work and C:\work\net, nothing beyond
-			t.Errorf("%s: asked %q", target, f.asked)
+		if len(f.children) != 2 { // C:\work and C:\work\net, nothing beyond
+			t.Errorf("%s: stepped %q", target, f.children)
 		}
+		if len(f.roots) != 1 || f.roots[0] != `C:\` {
+			t.Errorf("%s: roots %q", target, f.roots)
+		}
+	}
+	if f.live != 0 {
+		t.Errorf("%d nodes left open", f.live)
 	}
 }
 
@@ -159,9 +237,14 @@ func TestResolveLinksRefusesAMappedNetworkDriveThroughALink(t *testing.T) {
 	if _, err := resolveLinks(f, `C:\work\net`); !errors.Is(err, errNetwork) {
 		t.Fatalf("got %v", err)
 	}
+	for _, r := range f.roots {
+		if strings.HasPrefix(strings.ToUpper(r), "Q:") {
+			t.Errorf("the network drive was opened: %q", f.roots)
+		}
+	}
 }
 
-func TestResolveLinksStopsAtAnOnlineOnlyTargetAndGoesNoDeeper(t *testing.T) {
+func TestResolveLinksOpensNothingBelowAnOnlineOnlyPart(t *testing.T) {
 	f := newFakeLinks()
 	f.dir(`C:\work`)
 	f.offline(`C:\cloud`)
@@ -172,8 +255,14 @@ func TestResolveLinksStopsAtAnOnlineOnlyTargetAndGoesNoDeeper(t *testing.T) {
 	if err != nil || !online || !strings.EqualFold(got, `C:\cloud\inside\file.txt`) {
 		t.Fatalf("got %q %v %v", got, online, err)
 	}
-	if f.wasAsked(`C:\cloud\inside`) {
-		t.Errorf("looked inside an online-only folder: %q", f.asked)
+	if r.Below != `C:\cloud` {
+		t.Errorf("below %q", r.Below)
+	}
+	if f.wasStepped(`C:\cloud\inside`) {
+		t.Errorf("looked inside an online-only folder: %q", f.children)
+	}
+	if f.live != 0 {
+		t.Errorf("%d nodes left open", f.live)
 	}
 }
 
@@ -182,6 +271,7 @@ func TestResolveLinksOnlyFollowsDriveAndVolumeTargets(t *testing.T) {
 	f.dir(`C:\work`)
 	f.dir(`D:\ok`)
 	f.dir(`C:\ok`)
+	f.dir(`\\?\Volume{1234}\ok`)
 	for _, c := range []struct {
 		target string
 		ok     bool
@@ -196,10 +286,9 @@ func TestResolveLinksOnlyFollowsDriveAndVolumeTargets(t *testing.T) {
 		{`something-else`, false},
 	} {
 		f.junction(`C:\work\j`, c.target)
-		f.entries[lc(`\\?\Volume{1234}`)] = [2]uint32{}
 		_, err := resolveLinks(f, `C:\work\j`)
 		if c.ok {
-			if errors.Is(err, errLinkTarget) {
+			if err != nil {
 				t.Errorf("%s was refused: %v", c.target, err)
 			}
 			continue
@@ -213,7 +302,7 @@ func TestResolveLinksOnlyFollowsDriveAndVolumeTargets(t *testing.T) {
 func TestResolveLinksReturnsTheAttributesItRead(t *testing.T) {
 	f := newFakeLinks()
 	f.dir(`C:\work`)
-	f.entries[lc(`C:\work\file.txt`)] = [2]uint32{windows.FILE_ATTRIBUTE_ARCHIVE, 0}
+	f.file(`C:\work\file.txt`)
 	r, err := resolveLinks(f, `C:\work\file.txt`)
 	if err != nil || r.Folder() || r.Attrs != windows.FILE_ATTRIBUTE_ARCHIVE {
 		t.Fatalf("file: %+v %v", r, err)
@@ -244,6 +333,86 @@ func TestResolveLinksReportsAMissingPart(t *testing.T) {
 	f.junction(`C:\work\broken`, `\??\C:\nowhere`)
 	if _, err := resolveLinks(f, `C:\work\broken`); !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
 		t.Fatalf("got %v", err)
+	}
+	if f.live != 0 {
+		t.Errorf("%d nodes left open", f.live)
+	}
+}
+
+// The link test comes before the online-only test. A symbolic link that also
+// carries the offline mark is a link: read for where it leads, and not taken for
+// a file that is not on this PC.
+func TestLinkWithOfflineMarkIsReadAsALink(t *testing.T) {
+	f := newFakeLinks()
+	f.dir(`C:\a`)
+	f.offlineSymlink(`C:\a\out`, `\??\UNC\h\s`)
+	_, err := resolveLinks(f, `C:\a\out\app.dll`)
+	if !errors.Is(err, errNetwork) {
+		t.Fatalf("a link to the network marked offline gave %v, want errNetwork", err)
+	}
+	for _, p := range f.children {
+		if strings.HasPrefix(p, `\\`) {
+			t.Errorf("stepped to %q", p)
+		}
+	}
+
+	g := newFakeLinks()
+	g.dir(`C:\a`)
+	g.dir(`C:\real`)
+	g.file(`C:\real\app.dll`)
+	g.offlineSymlink(`C:\a\out`, `\??\C:\real`)
+	r, err := resolveLinks(g, `C:\a\out\app.dll`)
+	if err != nil || r.Online || r.Path != `C:\real\app.dll` {
+		t.Fatalf("a link to a local folder marked offline: %+v %v", r, err)
+	}
+	if g.live != 0 {
+		t.Errorf("%d nodes left open", g.live)
+	}
+}
+
+func TestResolveLinksUsesTheLongNamesOfTheFolders(t *testing.T) {
+	f := newFakeLinks()
+	f.dir(`C:\Program Files`)
+	f.dir(`C:\Program Files\Real Folder`)
+	var r linkResult
+	var err error
+	r, err = resolveLinks(f, `c:\PROGRAM FILES\real folder`)
+	if err != nil || r.Path != `C:\Program Files\Real Folder` || r.True != `C:\Program Files\Real Folder` {
+		t.Fatalf("got %+v %v", r, err)
+	}
+	// An online-only part is named in full too, and what was typed below it stays as typed.
+	f.offline(`C:\Cloud Folder`)
+	r, err = resolveLinks(f, `C:\CLOUD folder\Typed\As\Is`)
+	if err != nil || !r.Online || r.Below != `C:\Cloud Folder` || r.Path != `C:\Cloud Folder\Typed\As\Is` || r.True != "" {
+		t.Fatalf("got %+v %v", r, err)
+	}
+}
+
+func TestResolveLinksAsksForTheTruePathOfTheLastPartOnly(t *testing.T) {
+	f := newFakeLinks()
+	f.dir(`C:\a`)
+	f.dir(`C:\a\b`)
+	r, err := resolveLinks(f, `C:\a\b`)
+	if err != nil || r.True != `C:\a\b` {
+		t.Fatalf("got %+v %v", r, err)
+	}
+	f.noTrue[lc(`C:\a\b`)] = true
+	if r, err = resolveLinks(f, `C:\a\b`); err != nil || r.True != "" || r.Path != `C:\a\b` {
+		t.Fatalf("Windows could not say: %+v %v", r, err)
+	}
+}
+
+func TestLinkErrWordsNolinkErrors(t *testing.T) {
+	if err := linkErr(nolink.ErrNotFound); !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+		t.Errorf("not found: %v", err)
+	}
+	if err := linkErr(nolink.ErrBadName); !errors.Is(err, windows.ERROR_INVALID_NAME) {
+		t.Errorf("bad name: %v", err)
+	}
+	// A folder that answered for another name could not be read. It must never read as absent.
+	err := linkErr(nolink.ErrNameMismatch)
+	if !errors.Is(err, nolink.ErrNameMismatch) || errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) || errors.Is(err, windows.ERROR_INVALID_NAME) {
+		t.Errorf("a mismatch became %v", err)
 	}
 }
 
@@ -346,15 +515,15 @@ func TestLiveJunctionToAnOnlineOnlyFolderIsNeverOpened(t *testing.T) {
 	if c := newWinSource().Canonical(one); !strings.EqualFold(c, cloud) {
 		t.Errorf("Canonical %q, want the resolved path %q, not the text", c, cloud)
 	}
-	if len(*opened) != 0 {
-		t.Fatalf("opened %q", *opened)
+	if p := openedAtOrBelow(*opened, cloud); p != "" {
+		t.Fatalf("opened %q, in an online-only folder: %q", p, *opened)
 	}
 	// Through the junction to a file: the same.
 	file := writeFile(t, filepath.Join(root, "plain", "cloud.txt"))
 	setOffline(t, file)
 	mkJunction(t, filepath.Join(root, "toplain"), filepath.Join(root, "plain"))
 	got, err = ResolveTarget(filepath.Join(root, "toplain", "cloud.txt"))
-	if err != nil || !got.OnlineOnly || got.Folder || len(*opened) != 0 {
+	if p := openedAtOrBelow(*opened, file); err != nil || !got.OnlineOnly || got.Folder || p != "" {
 		t.Fatalf("file through a junction: %+v %v opened %q", got, err, *opened)
 	}
 }
@@ -444,5 +613,64 @@ func TestCanonicalFolderBehindLinks(t *testing.T) {
 	}
 	if !strings.HasPrefix(networkFolder, `\\`) {
 		t.Error("the network stand-in must not look like a local path")
+	}
+}
+
+// A working folder is walked from its drive and its true path is asked from the
+// last handle. Nothing is opened a second time by its name.
+func TestCanonicalFolderOpensNothingByNameAgain(t *testing.T) {
+	f := newFakeLinks()
+	f.dir(`C:\Proj`)
+	f.dir(`C:\Proj\Real`)
+	f.dir(`D:\Outside`)
+	f.junction(`C:\Proj\to`, `\??\D:\Outside`)
+	for _, c := range []struct{ folder, want string }{
+		{`c:\proj\REAL`, `C:\Proj\Real`},
+		{`C:\Proj\to`, `D:\Outside`},
+	} {
+		f.roots, f.children = nil, nil
+		if got := canonicalFolder(f, c.folder); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.folder, got, c.want)
+		}
+		for _, r := range f.roots {
+			if len(r) != 3 || r[1] != ':' || r[2] != '\\' {
+				t.Errorf("%s: a root that is not a drive was opened: %q", c.folder, r)
+			}
+		}
+		for _, p := range f.children {
+			if strings.Count(p, `\`) == 0 {
+				t.Errorf("%s: odd step %q", c.folder, p)
+			}
+		}
+	}
+	// The answer is the fake's true path, whatever the text said.
+	f.noTrue[lc(`C:\Proj\Real`)] = true
+	if got := canonicalFolder(f, `c:\proj\real`); got != `C:\Proj\Real` {
+		t.Errorf("no true path: got %q, want the walked path", got)
+	}
+	if f.live != 0 {
+		t.Errorf("%d nodes left open", f.live)
+	}
+}
+
+func TestCanonicalFolderDoesNotOpenANetworkTarget(t *testing.T) {
+	f := newFakeLinks()
+	f.dir(`C:\proj`)
+	f.junction(`C:\proj\net`, `\??\UNC\h\s\x`)
+	if got := canonicalFolder(f, `C:\proj\net\deeper`); got != networkFolder {
+		t.Fatalf("got %q, want %q", got, networkFolder)
+	}
+	for _, r := range f.roots {
+		if strings.HasPrefix(r, `\\`) {
+			t.Errorf("a network root was opened: %q", r)
+		}
+	}
+	for _, p := range f.children {
+		if strings.HasPrefix(p, `\\`) || strings.Contains(strings.ToLower(p), `\deeper`) {
+			t.Errorf("a step at or below the target: %q", p)
+		}
+	}
+	if f.live != 0 {
+		t.Errorf("%d nodes left open", f.live)
 	}
 }
