@@ -409,7 +409,13 @@ func ResolveTarget(arg string) (Target, error) {
 		}
 		path = r.True
 	}
-	return Target{Path: path, Folder: r.Folder(), Looked: path}, nil
+	t := Target{Path: path, Folder: r.Folder(), Looked: path}
+	if !strings.EqualFold(path, r.Path) {
+		// Windows gave the path through a mount point, which is a link. The walk
+		// that was checked is r.Path, and it is what is looked at from here on.
+		t.Walk, t.Looked = r.Path, r.Path
+	}
+	return t, nil
 }
 
 var _ Source = (*winSource)(nil)

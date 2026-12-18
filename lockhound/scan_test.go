@@ -1138,6 +1138,57 @@ func TestSearchEndsWhenFilesKeepChanging(t *testing.T) {
 	}
 }
 
+// The target of a volume that is mounted in a folder: everything is looked at
+// through the link-free form, Restart Manager gets the form the user typed, and
+// what is reported is in the form the user typed.
+func TestScanAndRecheckOnAMountedVolumeLookThroughTheLinkFreeForm(t *testing.T) {
+	const walk, shown = `\\?\Volume{1234}\sub`, `C:\mnt\x\sub`
+	tgt := Target{Path: shown, Folder: true, Walk: walk, Looked: walk}
+	ps := scanProcs()
+	f := newFake(ps)
+	f.addFile(walk + `\d\a.txt`)
+	f.addFile(walk + `\b.txt`)
+	f.holdFile(shown+`\d\a.txt`, holder(10, "node.exe", started))
+	evs := runScan(t, ctxBG, f, tgt)
+	found := allFound(evs)
+	if last := evs[len(evs)-1]; last.Err != nil || last.Checked != 2 || len(found) != 1 || found[0].Path != shown+`\d\a.txt` {
+		t.Fatalf("last %+v found %+v", evs[len(evs)-1], found)
+	}
+	for _, c := range f.calls {
+		for _, x := range c {
+			if !strings.HasPrefix(x, shown) {
+				t.Errorf("Restart Manager was asked about %q", x)
+			}
+		}
+	}
+	for _, c := range f.stateCalls {
+		for _, x := range c {
+			if !strings.HasPrefix(x, walk) {
+				t.Errorf("a look at %q", x)
+			}
+		}
+	}
+	rows := BuildRows(found, tgt)
+	if len(rows) != 1 || rows[0].Where != `d\a.txt` {
+		t.Errorf("rows %+v", rows)
+	}
+
+	f.exists, f.stateCalls, f.calls = nil, nil, nil
+	r, err := DoRecheck(ctxBG, f, tgt, env, found)
+	if err != nil || len(r.Now) != 1 || r.Now[0].Path != shown+`\d\a.txt` {
+		t.Fatalf("recheck %+v err %v", r.Now, err)
+	}
+	if !reflect.DeepEqual(f.exists, []string{walk}) {
+		t.Errorf("Exists was asked about %q", f.exists)
+	}
+	if len(f.stateCalls) != 1 || f.stateCalls[0][0] != walk+`\d\a.txt` {
+		t.Errorf("looks %q", f.stateCalls)
+	}
+	if len(f.calls) != 1 || f.calls[0][0] != shown+`\d\a.txt` {
+		t.Errorf("questions %q", f.calls)
+	}
+}
+
 // A file that turns into a link while a retry waits is dropped, not kept.
 func TestRecheckDropsAFileThatTurnsIntoALinkDuringARetry(t *testing.T) {
 	ps := scanProcs()

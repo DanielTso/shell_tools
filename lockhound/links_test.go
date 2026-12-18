@@ -25,6 +25,7 @@ type fakeLinks struct {
 	links   map[string]string    // lower-case path -> the target as stored
 	rel     map[string]bool      // relative symlinks
 	noTrue  map[string]bool      // lower-case paths that Windows cannot give a true path for
+	trueAs  map[string]string    // lower-case path -> the true path Windows gives for it, when that is another name
 
 	roots     []string // every root opened
 	children  []string // every child step, as the path it makes
@@ -34,7 +35,7 @@ type fakeLinks struct {
 
 func newFakeLinks() *fakeLinks {
 	return &fakeLinks{entries: map[string][2]uint32{}, names: map[string]string{}, links: map[string]string{},
-		rel: map[string]bool{}, noTrue: map[string]bool{}}
+		rel: map[string]bool{}, noTrue: map[string]bool{}, trueAs: map[string]string{}}
 }
 
 func (f *fakeLinks) set(p string, attrs, tag uint32) {
@@ -109,6 +110,9 @@ func (n *fakeNode) link() (string, bool, error) {
 func (n *fakeNode) truePath() (string, bool) {
 	if !n.handle || n.f.noTrue[lc(n.path)] {
 		return "", false
+	}
+	if p, ok := n.f.trueAs[lc(n.path)]; ok {
+		return p, true
 	}
 	return n.path, true
 }
@@ -703,5 +707,43 @@ func TestCanonicalFolderDoesNotOpenANetworkTarget(t *testing.T) {
 	}
 	if f.live != 0 {
 		t.Errorf("%d nodes left open", f.live)
+	}
+}
+
+// A folder on a volume that is mounted in a folder: Windows gives the true path
+// through the mount point, which is a link. The walk must not use it.
+func mountFake() *fakeLinks {
+	f := newFakeLinks()
+	f.dir(`C:\mnt`)
+	f.junction(`C:\mnt\x`, `\??\Volume{1234}\`)
+	f.dir(`\\?\Volume{1234}\sub`)
+	f.file(`\\?\Volume{1234}\sub\a.txt`)
+	f.trueAs[lc(`\\?\Volume{1234}\sub`)] = `C:\mnt\x\sub`
+	f.trueAs[lc(`\\?\Volume{1234}\sub\a.txt`)] = `C:\mnt\x\sub\a.txt`
+	return f
+}
+
+func TestResolveTargetOnAMountedVolumeKeepsTheLinkFreePathToWalk(t *testing.T) {
+	old := realLinks
+	realLinks = mountFake()
+	t.Cleanup(func() { realLinks = old })
+	got, err := ResolveTarget(`C:\mnt\x\sub`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Target{Path: `C:\mnt\x\sub`, Folder: true, Walk: `\\?\Volume{1234}\sub`, Looked: `\\?\Volume{1234}\sub`}
+	if got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	if got.show(`\\?\Volume{1234}\sub\d\a.txt`) != `C:\mnt\x\sub\d\a.txt` || got.show(`\\?\Volume{1234}\sub`) != `C:\mnt\x\sub` {
+		t.Errorf("show: %q", got.show(`\\?\Volume{1234}\sub\d\a.txt`))
+	}
+	if got.toWalk(`C:\mnt\x\sub\d\a.txt`) != `\\?\Volume{1234}\sub\d\a.txt` {
+		t.Errorf("toWalk: %q", got.toWalk(`C:\mnt\x\sub\d\a.txt`))
+	}
+	// An ordinary target has no second form.
+	realLinks = func() pathFS { f := newFakeLinks(); f.dir(`C:\a`); return f }()
+	if got, err := ResolveTarget(`C:\a`); err != nil || got.Walk != "" || got.Path != `C:\a` || got.walk() != `C:\a` {
+		t.Errorf("ordinary: %+v %v", got, err)
 	}
 }

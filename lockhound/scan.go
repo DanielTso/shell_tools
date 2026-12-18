@@ -57,9 +57,9 @@ var errNotLookedAt = errors.New("the file could not be looked at")
 // or the folder a file is in.
 func rootOf(t Target) string {
 	if t.Folder {
-		return t.Path
+		return t.walk()
 	}
-	return filepath.Dir(t.Path)
+	return filepath.Dir(t.walk())
 }
 
 // Counts is what a scan has seen so far.
@@ -419,6 +419,7 @@ func Scan(ctx context.Context, src Source, t Target, env Env, emit func(Event)) 
 		}
 	}
 
+	src = forTarget(src, t)
 	searchRoot := rootOf(t)
 	var files []string
 	var c Counts
@@ -428,13 +429,13 @@ func Scan(ctx context.Context, src Source, t Target, env Env, emit func(Event)) 
 		return
 	case t.Folder:
 		var err error
-		files, c, err = List(ctx, src, t.Path, maxFiles)
+		files, c, err = List(ctx, src, t.walk(), maxFiles)
 		if err != nil {
 			send(Event{Counts: c, Done: true, Err: err})
 			return
 		}
 	default:
-		files, c = []string{t.Path}, Counts{Total: 1}
+		files, c = []string{t.walk()}, Counts{Total: 1}
 	}
 	send(Event{Counts: c})
 
@@ -460,6 +461,9 @@ func Scan(ctx context.Context, src Source, t Target, env Env, emit func(Event)) 
 				}
 				held, bc, err := Search(ctx, src, searchRoot, batch)
 				found, perr := resolveHeld(src, held, env)
+				for i := range found {
+					found[i].Path = t.show(found[i].Path)
+				}
 				if err == nil {
 					err = perr
 				}
@@ -512,6 +516,7 @@ type answer struct {
 // what it has.
 func DoRecheck(ctx context.Context, src Source, t Target, env Env, known []Finding) (Recheck, error) {
 	r := Recheck{Old: append([]Finding(nil), known...)}
+	src = forTarget(src, t)
 	if !src.Exists(t.looked()) {
 		r.Gone = true
 		return r, nil
@@ -550,7 +555,7 @@ func DoRecheck(ctx context.Context, src Source, t Target, env Env, known []Findi
 				}
 				// askHolders looks at the file just before the question, after the
 				// question has its session slot. A file that is not plain is not asked about.
-				hs, err := askHolders(ctx, src, searchRoot, []string{files[i]})
+				hs, err := askHolders(ctx, src, searchRoot, []string{t.toWalk(files[i])})
 				var changed *stateChanged
 				switch {
 				case errors.As(err, &changed):

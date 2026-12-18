@@ -30,6 +30,67 @@ type Target struct {
 	// was typed after it. Nothing is ever asked about a path with an unread part in
 	// it. Empty means the same as Path.
 	Looked string
+	// Walk is the path with no link in it that was walked to reach the target. It
+	// is empty when that is the same as Path. It differs when Windows gives the
+	// true path of a folder through a mount point: a volume mounted in a folder.
+	// That path has a link in it, so everything is looked at through Walk, which
+	// can be \\?\Volume{...}\..., and Path is for showing, comparing and asking
+	// Restart Manager. Looked is in the form of Walk.
+	Walk string
+}
+
+// walk is the path to look at: Walk, or Path when it is not set.
+func (t Target) walk() string {
+	if t.Walk == "" {
+		return t.Path
+	}
+	return t.Walk
+}
+
+// show turns a path below the target in the form of Walk into the form of Path.
+func (t Target) show(p string) string { return swapRoot(t.Walk, t.Path, p) }
+
+// toWalk turns a path below the target in the form of Path into the form of Walk.
+func (t Target) toWalk(p string) string { return swapRoot(t.Path, t.Walk, p) }
+
+// swapRoot puts to in place of from at the start of p. A path that is not below
+// from is returned as it is. With no Walk there is nothing to swap.
+func swapRoot(from, to, p string) string {
+	if t := strings.TrimSpace(from); t == "" || to == "" {
+		return p
+	}
+	rel, ok := Inside(from, p)
+	switch {
+	case !ok:
+		return p
+	case rel == ".":
+		return to
+	}
+	return joinPath(to, rel)
+}
+
+// shownSource is a Source that gives Restart Manager the form of a path that the
+// user typed, while everything else is looked at in the link-free form.
+type shownSource struct {
+	Source
+	t Target
+}
+
+func (s shownSource) Holders(files []string) ([]locks.Holder, error) {
+	shown := make([]string, len(files))
+	for i, f := range files {
+		shown[i] = s.t.show(f)
+	}
+	return s.Source.Holders(shown)
+}
+
+// forTarget is src, made to ask Restart Manager in the form of t.Path when t has
+// a second form to look through.
+func forTarget(src Source, t Target) Source {
+	if t.Walk == "" {
+		return src
+	}
+	return shownSource{Source: src, t: t}
 }
 
 // looked is Looked, or Path when it is not set.
