@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -21,11 +22,35 @@ type spySource struct {
 	*winSource
 	mu    sync.Mutex
 	asked []string
+	looks map[string]time.Time // when each file was last looked at, by lower-case path
+	gaps  []time.Duration      // for each question, how long after the last look at the file it was asked
+}
+
+func (s *spySource) States(root string, files []string) []FileState {
+	out := s.winSource.States(root, files)
+	now := time.Now()
+	s.mu.Lock()
+	if s.looks == nil {
+		s.looks = map[string]time.Time{}
+	}
+	for _, f := range files {
+		s.looks[strings.ToLower(f)] = now
+	}
+	s.mu.Unlock()
+	return out
 }
 
 func (s *spySource) Holders(files []string) ([]locks.Holder, error) {
+	now := time.Now()
 	s.mu.Lock()
 	s.asked = append(s.asked, files...)
+	for _, f := range files {
+		if at, ok := s.looks[strings.ToLower(f)]; ok {
+			s.gaps = append(s.gaps, now.Sub(at))
+		} else {
+			s.gaps = append(s.gaps, time.Hour) // never looked at
+		}
+	}
 	s.mu.Unlock()
 	return s.winSource.Holders(files)
 }
@@ -622,6 +647,44 @@ func TestLiveRecheckDoesNotFollowASwappedJunction(t *testing.T) {
 		if f.How == FileOpen {
 			t.Errorf("the recheck reported %+v (helper %d holds the file the junction leads to, helper %d held the old one)", f, second.pid, first.pid)
 		}
+	}
+}
+
+// The look at a file and the question about it are close together: the look is
+// made after the question has its session slot, not once for the whole group.
+func TestLiveRecheckLooksJustBeforeEachQuestion(t *testing.T) {
+	root := tempRoot(t)
+	var files []string
+	for i := 0; i < 40; i++ {
+		files = append(files, writeFile(t, filepath.Join(root, "d", fmt.Sprintf("held%02d.txt", i))))
+	}
+	startHelper(t, "", files...)
+	tgt, err := ResolveTarget(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := &spySource{winSource: newWinSource()}
+	var known []Finding // runScanWith gives a scan 20 seconds: with 40 held files each question can take a second
+	Scan(withSessionLimit(ctxBG, maxSessions), src, tgt, liveEnv(), func(e Event) { known = append(known, e.Found...) })
+	if len(known) != 40 {
+		t.Fatalf("scan found %d of 40", len(known))
+	}
+	src.mu.Lock()
+	src.gaps = nil
+	src.mu.Unlock()
+	r, err := DoRecheck(withSessionLimit(ctxBG, maxSessions), src, tgt, liveEnv(), known)
+	if err != nil || len(r.Now) != 40 {
+		t.Fatalf("recheck: %d findings, %v", len(r.Now), err)
+	}
+	src.mu.Lock()
+	defer src.mu.Unlock()
+	var worst time.Duration
+	for _, g := range src.gaps {
+		worst = max(worst, g)
+	}
+	t.Logf("%d questions, the longest %v after the look at its file", len(src.gaps), worst)
+	if len(src.gaps) != 40 || worst > 250*time.Millisecond {
+		t.Errorf("%d questions, the longest %v after its look: the look is too far from the question", len(src.gaps), worst)
 	}
 }
 

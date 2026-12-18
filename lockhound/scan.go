@@ -216,25 +216,28 @@ func List(ctx context.Context, src Source, root string, limit int) (files []stri
 	return files, c, nil
 }
 
-// askHolders asks Restart Manager about files, which are all below root. When
-// Windows cannot answer at all, splitting the group would not help, so it waits
-// and asks again, three times, and then gives up with the error.
+// stateChanged is the error of a question that was not asked because, at the
+// look made just before it, a file was not plain or gone. It says which files,
+// and is errStateChanged.
+type stateChanged struct{ states []FileState }
+
+func (e *stateChanged) Error() string { return errStateChanged.Error() }
+
+func (e *stateChanged) Is(target error) bool { return target == errStateChanged }
+
+// askHolders asks Restart Manager about files, which are all below root. Every
+// question is preceded by a look at the files, made after the question has its
+// session slot, so that no waiting lies between the look and the question. A
+// file that is online-only, a link, or could not be looked at is not asked
+// about: the answer is a *stateChanged, which is errStateChanged. When Windows
+// cannot answer at all, splitting the group would not help, so it waits and asks
+// again, three times, each time after a new look, and then gives up with the error.
 func askHolders(ctx context.Context, src Source, root string, files []string) ([]locks.Holder, error) {
 	for try := 0; ; try++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if try > 0 {
-			// Time has passed. A file may have gone online-only or become a link
-			// meanwhile, and asking about it could open it.
-			states := src.States(root, files)
-			for i := range files {
-				if st := stateAt(states, i); st != filePlain && st != fileGone {
-					return nil, errStateChanged
-				}
-			}
-		}
-		hs, err := holdersLimited(ctx, src, files)
+		hs, err := lookAndAsk(ctx, src, root, files)
 		if errors.Is(err, errSessionWait) {
 			return nil, ctx.Err()
 		}
@@ -259,20 +262,30 @@ func stateAt(states []FileState, i int) FileState {
 
 var errSessionWait = errors.New("waiting for a session ended")
 
-// holdersLimited is src.Holders, but waits for one of the session slots in ctx
-// first. A call that never returns keeps its slot, and so cannot be added to
-// without end.
-func holdersLimited(ctx context.Context, src Source, files []string) ([]locks.Holder, error) {
-	slots, _ := ctx.Value(sessionSlots{}).(chan struct{})
-	if slots == nil {
-		return src.Holders(files)
+// lookAndAsk waits for one of the session slots in ctx, looks at the files, and
+// asks Restart Manager if every file is plain or gone. A call that never returns
+// keeps its slot, and so cannot be added to without end.
+func lookAndAsk(ctx context.Context, src Source, root string, files []string) ([]locks.Holder, error) {
+	if slots, _ := ctx.Value(sessionSlots{}).(chan struct{}); slots != nil {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return nil, errSessionWait
+		}
+		defer func() { <-slots }()
 	}
-	select {
-	case slots <- struct{}{}:
-	case <-ctx.Done():
-		return nil, errSessionWait
+	got := src.States(root, files)
+	states := make([]FileState, len(files))
+	bad := false
+	for i := range files {
+		states[i] = stateAt(got, i)
+		if states[i] != filePlain && states[i] != fileGone {
+			bad = true
+		}
 	}
-	defer func() { <-slots }()
+	if bad {
+		return nil, &stateChanged{states: states}
+	}
 	return src.Holders(files)
 }
 
@@ -294,39 +307,42 @@ func search(ctx context.Context, src Source, root string, files []string, held m
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	states := src.States(root, files)
-	keep := make([]string, 0, len(files))
-	for i, f := range files {
-		switch stateAt(states, i) {
-		case fileOnlineOnly:
-			c.OnlineOnly++
-		case fileLink:
-			c.unreadable(errBecameLink)
-		case fileUnreadable:
-			c.unreadable(errNotLookedAt)
-		default: // plain, or gone: asked, as nobody can hold what is not there
-			keep = append(keep, f)
-		}
-	}
-	if len(keep) == 0 {
+	if len(files) == 0 {
 		return nil
 	}
-	hs, err := askHolders(ctx, src, root, keep)
+	hs, err := askHolders(ctx, src, root, files)
 	if cerr := ctx.Err(); cerr != nil {
 		return cerr
 	}
-	if errors.Is(err, errStateChanged) {
-		return search(ctx, src, root, keep, held, c) // it looks again, and counts the file that changed
+	var changed *stateChanged
+	if errors.As(err, &changed) {
+		// The look found files that must not be asked about. They are counted and
+		// left out, and the others are asked again after a new look. Each repeat
+		// leaves out at least one file, so this ends.
+		keep := make([]string, 0, len(files))
+		for i, f := range files {
+			switch changed.states[i] {
+			case fileOnlineOnly:
+				c.OnlineOnly++
+			case fileLink:
+				c.unreadable(errBecameLink)
+			case fileUnreadable:
+				c.unreadable(errNotLookedAt)
+			default:
+				keep = append(keep, f)
+			}
+		}
+		return search(ctx, src, root, keep, held, c)
 	}
 	if errors.Is(err, locks.ErrUnavailable) {
 		return err
 	}
 	if err == nil && len(hs) == 0 {
-		c.Checked += len(keep)
-		c.Verified += len(keep)
+		c.Checked += len(files)
+		c.Verified += len(files)
 		return nil
 	}
-	if len(keep) == 1 {
+	if len(files) == 1 {
 		c.Checked++
 		if err != nil {
 			c.Unreadable++
@@ -335,13 +351,13 @@ func search(ctx context.Context, src Source, root string, files []string, held m
 			}
 		} else {
 			c.Verified++
-			held[keep[0]] = hs
+			held[files[0]] = hs
 		}
 		return nil
 	}
-	size := (len(keep) + splitInto - 1) / splitInto
-	for i := 0; i < len(keep); i += size {
-		if err := search(ctx, src, root, keep[i:min(i+size, len(keep))], held, c); err != nil {
+	size := (len(files) + splitInto - 1) / splitInto
+	for i := 0; i < len(files); i += size {
+		if err := search(ctx, src, root, files[i:min(i+size, len(files))], held, c); err != nil {
 			return err
 		}
 	}
@@ -484,14 +500,16 @@ type answer struct {
 	dropped bool // the path is a link now, or could not be looked at: nothing is said about it
 }
 
-// DoRecheck looks at every file in known again, once for all of them, and then
-// asks about each on its own and four at a time because most are still held, and
-// reads every working folder again so new ones appear too. A file that is a link
-// now, or is below one, or could not be looked at, is not asked about and its
-// finding is dropped, even when its process still runs. For a file target it always asks about that file. A file that
-// now gives an error keeps its old findings while their process still runs: a
-// file being deleted gives "access denied" while somebody holds it. If Windows
-// cannot answer, it returns an error and the caller keeps what it has.
+// DoRecheck asks again about every file in known, each on its own and four at a
+// time because most are still held, and reads every working folder again so new
+// ones appear too. Each file is looked at just before its own question, after
+// the question has its session slot. A file that is a link now, or is below one,
+// or could not be looked at, is not asked about and its finding is dropped, even
+// when its process still runs. For a file target it always asks about that
+// file. A file that now gives an error keeps its old findings while their
+// process still runs: a file being deleted gives "access denied" while somebody
+// holds it. If Windows cannot answer, it returns an error and the caller keeps
+// what it has.
 func DoRecheck(ctx context.Context, src Source, t Target, env Env, known []Finding) (Recheck, error) {
 	r := Recheck{Old: append([]Finding(nil), known...)}
 	if !src.Exists(t.looked()) {
@@ -515,20 +533,7 @@ func DoRecheck(ctx context.Context, src Source, t Target, env Env, known []Findi
 	}
 
 	searchRoot := rootOf(t)
-	states := src.States(searchRoot, files)
 	answers := make([]answer, len(files))
-	// apply puts what a look found into answer i, and says whether the file may be asked about.
-	apply := func(i int, st FileState) bool {
-		switch st {
-		case fileOnlineOnly:
-			answers[i].err = errors.New("online-only") // never asked
-		case fileLink, fileUnreadable:
-			answers[i].dropped = true
-		default:
-			return true
-		}
-		return false
-	}
 	idx := make(chan int, len(files))
 	for i := range files {
 		idx <- i
@@ -543,15 +548,20 @@ func DoRecheck(ctx context.Context, src Source, t Target, env Env, known []Findi
 				if ctx.Err() != nil {
 					return
 				}
-				if !apply(i, stateAt(states, i)) {
-					continue
-				}
-				answers[i].holders, answers[i].err = askHolders(ctx, src, searchRoot, []string{files[i]})
-				if errors.Is(answers[i].err, errStateChanged) { // it changed while a retry waited
-					answers[i].err = nil
-					if st := stateAt(src.States(searchRoot, files[i:i+1]), 0); apply(i, st) {
-						answers[i].err = errNotLookedAt // it looks plain again: say nothing rather than guess
+				// askHolders looks at the file just before the question, after the
+				// question has its session slot. A file that is not plain is not asked about.
+				hs, err := askHolders(ctx, src, searchRoot, []string{files[i]})
+				var changed *stateChanged
+				switch {
+				case errors.As(err, &changed):
+					switch changed.states[0] {
+					case fileOnlineOnly:
+						answers[i].err = errors.New("online-only") // never asked
+					default: // a link now, or it could not be looked at
+						answers[i].dropped = true
 					}
+				default:
+					answers[i].holders, answers[i].err = hs, err
 				}
 			}
 		}()

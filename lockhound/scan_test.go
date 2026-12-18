@@ -25,17 +25,18 @@ func init() { unavailableWait = time.Millisecond }
 // log of every question asked.
 type fakeSource struct {
 	mu            sync.Mutex
-	dirs          map[string][]Entry        // by lower-case folder path
-	dirErr        map[string]error          // a folder that cannot be opened
-	listErr       map[string]error          // a folder that opens but cannot be listed
-	becameLink    map[string]bool           // lower-case path of a folder that Child finds is a link now
-	held          map[string][]locks.Holder // by lower-case file path
-	denied        map[string]bool           // Restart Manager refuses these, which fails the whole batch
-	online        map[string]bool           // files that States says are online-only, by lower-case path
-	linkNow       map[string]bool           // files that States says are links now, or below one
-	unreadableNow map[string]bool           // files that States could not look at
-	missing       map[string]bool           // files that States says are not there
-	stateCalls    [][]string                // every States call, in order
+	dirs          map[string][]Entry                      // by lower-case folder path
+	dirErr        map[string]error                        // a folder that cannot be opened
+	listErr       map[string]error                        // a folder that opens but cannot be listed
+	becameLink    map[string]bool                         // lower-case path of a folder that Child finds is a link now
+	held          map[string][]locks.Holder               // by lower-case file path
+	denied        map[string]bool                         // Restart Manager refuses these, which fails the whole batch
+	online        map[string]bool                         // files that States says are online-only, by lower-case path
+	linkNow       map[string]bool                         // files that States says are links now, or below one
+	unreadableNow map[string]bool                         // files that States could not look at
+	missing       map[string]bool                         // files that States says are not there
+	stateCalls    [][]string                              // every States call, in order
+	statesHook    func(n int, files []string) []FileState // when it gives an answer for call n (from 1), that is used
 	ps            Processes
 	psErr         error
 	canon         map[string]string
@@ -152,6 +153,11 @@ func (f *fakeSource) States(root string, files []string) []FileState {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.stateCalls = append(f.stateCalls, append([]string(nil), files...))
+	if f.statesHook != nil {
+		if out := f.statesHook(len(f.stateCalls), files); out != nil {
+			return out
+		}
+	}
 	out := make([]FileState, len(files))
 	for i, file := range files {
 		k := lc(file)
@@ -1039,9 +1045,96 @@ func TestRecheckDropsAHolderOnAPathThatBecameALink(t *testing.T) {
 	if r, err = DoRecheck(ctxBG, f, Target{Path: root, Folder: true}, env, known[1:]); err != nil || len(r.Now) != 1 || f.callCount() != 0 {
 		t.Fatalf("online-only: now %+v err %v calls %d", r.Now, err, f.callCount())
 	}
-	// States are read once for all the files, from the folder the target is in.
-	if len(f.stateCalls) != 1 {
-		t.Errorf("%d States calls", len(f.stateCalls))
+	// Each file is looked at on its own, just before its own question.
+	if len(f.stateCalls) != 1 || len(f.stateCalls[0]) != 1 {
+		t.Errorf("States calls %v", f.stateCalls)
+	}
+}
+
+// The look at a file is made after the question has its session slot, one file at
+// a time, so that nothing that happens while a question waits for a slot, or
+// while the others are asked, lies between the look and the question.
+func TestRecheckNeverAsksAboutAFileThatBecameALinkWhileItWaited(t *testing.T) {
+	ps := scanProcs()
+	f := newFake(ps)
+	a, b := root+`\a.txt`, root+`\b.txt`
+	f.holdFile(a, holder(10, "node.exe", started))
+	f.holdFile(b, holder(10, "node.exe", started))
+	known := []Finding{knownFinding(t, ps, 10, a), knownFinding(t, ps, 10, b)}
+	var once sync.Once
+	f.onHolders = func(files []string) {
+		once.Do(func() { // while the first question runs, the other file becomes a link
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			for _, x := range known {
+				if !strings.EqualFold(x.Path, files[0]) {
+					f.linkNow[lc(x.Path)] = true
+				}
+			}
+		})
+	}
+	f.delay = 20 * time.Millisecond
+	ctx := withSessionLimit(ctxBG, 1) // the second question waits for the slot
+	r, err := DoRecheck(ctx, f, Target{Path: root, Folder: true}, env, known)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.callCount() != 1 || len(r.Now) != 1 {
+		t.Fatalf("%d questions, %d findings: %v", f.callCount(), len(r.Now), f.calls)
+	}
+	for _, c := range f.stateCalls {
+		if len(c) != 1 {
+			t.Errorf("a look at %d files at once: %v", len(c), c)
+		}
+	}
+}
+
+// A file that gets a different answer at each look: a link at the look before a
+// retry, and plain at the next. Its finding is dropped, not kept.
+func TestRecheckDropsAFileThatBecameALinkEvenIfTheNextLookSaysPlain(t *testing.T) {
+	ps := scanProcs()
+	f := newFake(ps)
+	file := root + `\a.txt`
+	f.holdFile(file, holder(10, "node.exe", started))
+	known := []Finding{knownFinding(t, ps, 10, file)}
+	f.unavailable = 1
+	f.statesHook = func(n int, files []string) []FileState {
+		if n == 2 { // the look before the retry
+			return []FileState{fileLink}
+		}
+		return nil
+	}
+	r, err := DoRecheck(ctxBG, f, Target{Path: root, Folder: true}, env, known)
+	if err != nil || len(r.Now) != 0 {
+		t.Fatalf("now %+v err %v", r.Now, err)
+	}
+}
+
+// Files that change at every look cannot keep Search going: each repeat leaves
+// at least one file out, so it ends, and every file is accounted for.
+func TestSearchEndsWhenFilesKeepChanging(t *testing.T) {
+	f := newFake(nil)
+	files := fileNames(8)
+	f.unavailable = -1
+	f.statesHook = func(n int, fs []string) []FileState {
+		if n > 400 {
+			return nil // a safety stop for the test, so that a loop is reported and not endless
+		}
+		out := make([]FileState, len(fs))
+		if n%2 == 0 {
+			out[0] = fileLink // at every second look the first file of the group is a link
+		}
+		return out
+	}
+	_, c, err := Search(ctxBG, f, root, files)
+	f.mu.Lock()
+	looks := len(f.stateCalls)
+	f.mu.Unlock()
+	if looks > 100 {
+		t.Fatalf("%d looks: Search did not end", looks)
+	}
+	if !errors.Is(err, locks.ErrUnavailable) && c.Checked != len(files) {
+		t.Errorf("err %v counts %+v", err, c)
 	}
 }
 
