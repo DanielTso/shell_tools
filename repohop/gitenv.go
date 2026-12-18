@@ -74,7 +74,7 @@ var readDiff = setOf("renames", "renamelimit", "algorithm", "context", "interhun
 var readDiffDriver = setOf("xfuncname", "funcname", "binary", "wordregex", "cachetextconv", "algorithm", "textconv", "command")
 
 // readSections are sections of which every setting is fine for a read.
-var readSections = setOf("extensions", "status", "index", "feature", "splitindex", "commitgraph", "sparse", "worktree",
+var readSections = setOf("status", "index", "feature", "splitindex", "commitgraph", "sparse", "worktree",
 	"user", "pull", "push", "merge", "rebase", "rerere", "init", "color", "column", "advice", "log", "blame", "format",
 	"i18n", "gc", "maintenance", "pack", "fetch", "receive", "transfer", "uploadpack", "commit", "tag", "gpg",
 	"credential", "http", "url", "alias", "mergetool", "difftool", "sequence", "stash", "help", "interactive", "notes",
@@ -98,6 +98,8 @@ func readAllowed(s setting) (why string, ok bool) {
 	}
 	section, variable = strings.ToLower(section), strings.ToLower(variable)
 	switch {
+	case section == "extensions":
+		return extensionAllowed(sub, variable, s.Value, nil)
 	case section == "core":
 		switch {
 		case sub != "":
@@ -249,7 +251,7 @@ var allowedSubmodule = setOf("url", "active", "branch", "ignore", "update")
 
 // allowedSections are sections of which a fetch uses nothing, so every setting
 // in them is fine.
-var allowedSections = setOf("user", "extensions", "pull", "push", "merge", "rebase", "rerere", "init",
+var allowedSections = setOf("user", "pull", "push", "merge", "rebase", "rerere", "init",
 	"color", "status", "log", "gui", "gitg", "blame", "maintenance")
 
 // allowedFetch are the fetch.* settings that change how a fetch reports or checks,
@@ -329,10 +331,7 @@ func fetchAllowed(s setting, remotes map[string]bool) (reason string, ok bool) {
 	section, variable = strings.ToLower(section), strings.ToLower(variable)
 	switch {
 	case section == "extensions":
-		if variable == "partialclone" && !remotes[s.Value] {
-			return "not the name of a remote", false
-		}
-		return "", true
+		return extensionAllowed(sub, variable, s.Value, remotes)
 	case allowedSections[section]:
 		return "", true
 	case section == "core":
@@ -501,4 +500,43 @@ func gitEnv(base []string, repo string, force []setting, reading bool) []string 
 		}
 	}
 	return env
+}
+
+// extensionAllowed is the list of extensions.* settings, by name and with checked
+// values, for reading and for fetching. An extension can carry a place: with
+// core.repositoryformatversion=1, extensions.refStorage=files://<folder> makes
+// git read HEAD and every ref from that folder, and a network path there is
+// opened by every reading command. So only the values git itself uses are
+// allowed: refStorage files or reftable, objectFormat and compatObjectFormat
+// sha1 or sha256, three booleans, and a partial clone of a plain-named remote.
+// remotes is nil for reading, and for a fetch holds the remotes that have a
+// server address, one of which a partial clone must name.
+func extensionAllowed(sub, variable, value string, remotes map[string]bool) (why string, ok bool) {
+	if sub != "" {
+		return "", false
+	}
+	bad := "not a value that repohop knows"
+	switch variable {
+	case "refstorage":
+		if value == "files" || value == "reftable" {
+			return "", true
+		}
+	case "objectformat", "compatobjectformat":
+		if value == "sha1" || value == "sha256" {
+			return "", true
+		}
+	case "worktreeconfig", "preciousobjects", "relativeworktrees":
+		switch strings.ToLower(value) {
+		case "", "true", "false", "yes", "no", "on", "off", "1", "0":
+			return "", true
+		}
+	case "partialclone":
+		bad = "not the name of a remote"
+		if remotes == nil && plainName(value) || remotes != nil && remotes[value] {
+			return "", true
+		}
+	default:
+		return "", false
+	}
+	return bad, false
 }

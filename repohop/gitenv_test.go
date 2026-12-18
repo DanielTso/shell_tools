@@ -169,13 +169,7 @@ func TestUnsafeSettingsAllowList(t *testing.T) {
 	allowed := fetchAllowedSamples
 	base := []setting{{"local", "remote.origin.url", "https://example.com/r.git"}}
 	for _, k := range allowed {
-		value := "x"
-		if k == "branch.main.remote" {
-			value = "origin"
-		}
-		if strings.Contains(strings.ToLower(k), "remote.origin.url") || strings.HasSuffix(k, ".url") {
-			value = "https://example.com/r.git"
-		}
+		value := sampleValue(k)
 		for _, scope := range []string{"local", "worktree", "command"} {
 			if got := unsafeSettings(append(append([]setting(nil), base...), setting{scope, k, value})); len(got) != 0 {
 				t.Errorf("%s in %s was refused: %v", k, scope, got)
@@ -394,6 +388,7 @@ var readPass = []string{
 	"submodule.libs/a.url=https://h/a", "core.fsmonitor=false", "branch.main.remote=.", "branch.main.pushRemote=origin",
 	"remote.pushdefault=origin", "branch.autosetupmerge=true", "diff.algorithm=patience", "diff.external=x",
 	"core.editor=code --wait", "credential.helper=store", "url.https://h/.insteadOf=x", "extensions.partialClone=origin",
+	"extensions.refStorage=files", "extensions.objectFormat=sha256",
 }
 
 // readFail are settings that a read must refuse, with the scope of the repo.
@@ -401,7 +396,7 @@ var readFail = []string{
 	"diff.orderFile=x", "core.excludesFile=x", "core.attributesFile=x", "core.worktree=//h/s", `core.hooksPath=\\h\s`,
 	"include.path=x", "includeIf.gitdir:x.path=y", "safe.directory=*", "trace2.eventTarget=x", "foo.bar=1",
 	"remote.//h/s/x.url=https://h/x", "remote.a b.url=https://h/x", "filter..clean=x", "filter.\xff.clean=x",
-	"branch.x.remote=//h/s", "branch.x.merge=refs/heads/../../x", "mailmap.file=x", "core.fsmonitor=C:x", "core.sub.filemode=1",
+	"branch.x.remote=//h/s", "branch.x.merge=refs/heads/../../x", "mailmap.file=x", "core.fsmonitor=C:x", "core.sub.filemode=1", "extensions.refStorage=files://C:/altrefs", "extensions.noop=1",
 	"diff.x.orderfile=1", "protocol.ext.allow=always", "core.pager.x=1", "fsmonitor.x=y",
 }
 
@@ -487,14 +482,7 @@ func TestFetchListIsInsideReadList(t *testing.T) {
 		}
 	}
 	for _, k := range fetchAllowedSamples {
-		value := "x"
-		if k == "branch.main.remote" {
-			value = "origin"
-		}
-		if strings.HasSuffix(k, ".url") {
-			value = "https://example.com/r.git"
-		}
-		check(k, value)
+		check(k, sampleValue(k))
 	}
 	for _, l := range readPass {
 		k, v, _ := strings.Cut(l, "=")
@@ -629,5 +617,69 @@ func TestFetchEnvironmentHasNoFileProtocol(t *testing.T) {
 		if m["GIT_WORK_TREE"] != `C:\r` {
 			t.Errorf("reading %v: GIT_WORK_TREE %q", reading, m["GIT_WORK_TREE"])
 		}
+	}
+}
+
+// sampleValue is a value that the lists accept for the keys of fetchAllowedSamples.
+func sampleValue(k string) string {
+	switch {
+	case k == "branch.main.remote":
+		return "origin"
+	case strings.HasSuffix(strings.ToLower(k), ".url"):
+		return "https://example.com/r.git"
+	case strings.EqualFold(k, "extensions.worktreeconfig"):
+		return "true"
+	case strings.EqualFold(k, "extensions.objectformat"):
+		return "sha256"
+	}
+	return "x"
+}
+
+// ---- extensions are allowed by name, with checked values ----
+
+func TestExtensionsAreAllowedByNameAndValue(t *testing.T) {
+	remote := setting{"local", "remote.origin.url", "https://h/x"}
+	pass := []string{
+		"extensions.refStorage=files", "extensions.refstorage=reftable", "extensions.objectFormat=sha1", "extensions.objectformat=sha256",
+		"extensions.compatObjectFormat=sha1", "extensions.compatobjectformat=sha256",
+		"extensions.worktreeConfig=true", "extensions.worktreeConfig=false", "extensions.worktreeConfig=yes", "extensions.worktreeConfig=0",
+		"extensions.worktreeConfig=", "extensions.preciousObjects=1", "extensions.preciousObjects=off", "extensions.relativeWorktrees=on",
+		"extensions.partialClone=origin",
+	}
+	fail := []string{
+		"extensions.refStorage=files://C:/altrefs", "extensions.refStorage=files://h/s", `extensions.refStorage=files://\\h\s`,
+		"extensions.refStorage=Files", "extensions.refStorage=", "extensions.refStorage=//h/s", "extensions.refStorage=reftable:x",
+		"extensions.objectFormat=x", "extensions.objectFormat=SHA1", "extensions.objectFormat=", "extensions.compatObjectFormat=md5",
+		"extensions.worktreeConfig=maybe", "extensions.preciousObjects=//h", "extensions.relativeWorktrees=2",
+		"extensions.partialClone=//h/s", "extensions.partialClone=a b", "extensions.partialClone=", "extensions.partialClone=-x",
+		"extensions.noop=1", "extensions.submodulePathConfig=true", "extensions.anything=x", "extensions.x.refStorage=files",
+	}
+	for _, l := range pass {
+		k, v, _ := strings.Cut(l, "=")
+		all := []setting{remote, {"local", k, v}}
+		if got := notOnReadList(all); len(got) != 0 {
+			t.Errorf("%s was refused for reading: %v", l, got)
+		}
+		if got := unsafeSettings(all); len(got) != 0 {
+			t.Errorf("%s was refused for fetching: %v", l, got)
+		}
+	}
+	for _, l := range fail {
+		k, v, _ := strings.Cut(l, "=")
+		all := []setting{remote, {"local", k, v}}
+		if got := notOnReadList(all); len(got) != 1 || !strings.HasPrefix(got[0], k) {
+			t.Errorf("%s was not refused for reading: %v", l, got)
+		}
+		if got := unsafeSettings(all); len(got) != 1 || !strings.HasPrefix(got[0], k) {
+			t.Errorf("%s was not refused for fetching: %v", l, got)
+		}
+		// the user's own are not checked
+		if got := notOnReadList([]setting{{"global", k, v}}); len(got) != 0 {
+			t.Errorf("%s from the user: %v", l, got)
+		}
+	}
+	// a fetch also needs the partial clone to name a remote that has an address
+	if got := unsafeSettings([]setting{{"local", "extensions.partialClone", "origin"}}); len(got) != 1 {
+		t.Errorf("a partial clone of a remote that is not there: %v", got)
 	}
 }
