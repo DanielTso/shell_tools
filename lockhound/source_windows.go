@@ -345,6 +345,29 @@ func canonicalFolder(fs pathFS, folder string) string {
 	return final
 }
 
+// absolute makes arg an absolute path. A path that is already absolute on a
+// drive, with or without \\?\ in front, is only cleaned: filepath.Abs asks
+// Windows for the full name, and Windows drops a dot or a space at the end of a
+// name, so report.txt. would become report.txt, another file. Only a relative
+// path gets the working folder put in front, and then a name that ends in a dot
+// or a space is taken by Windows as the name without it.
+func absolute(arg string) (string, error) {
+	p := strings.TrimPrefix(arg, `\\?\`)
+	if isDrivePath(p) {
+		return filepath.Clean(p), nil
+	}
+	abs, err := filepath.Abs(arg)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimPrefix(abs, `\\?\`), nil
+}
+
+// isDrivePath says whether p is X:\ or X:/ followed by anything.
+func isDrivePath(p string) bool {
+	return len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/') && (p[0]|0x20 >= 'a' && p[0]|0x20 <= 'z')
+}
+
 // ResolveTarget turns what was typed into a Target with a true absolute path.
 // Network paths are refused before anything touches them. A file that is
 // online-only is never opened.
@@ -356,11 +379,10 @@ func ResolveTarget(arg string) (Target, error) {
 	if isNetworkPath(arg) {
 		return Target{}, fmt.Errorf("%w: %s", errNetwork, arg)
 	}
-	abs, err := filepath.Abs(arg)
+	abs, err := absolute(arg)
 	if err != nil {
 		return Target{}, err
 	}
-	abs = strings.TrimPrefix(abs, `\\?\`)
 	if isNetworkPath(abs) {
 		return Target{}, fmt.Errorf("%w: %s", errNetwork, abs)
 	}

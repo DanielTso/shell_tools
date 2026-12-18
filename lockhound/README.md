@@ -138,6 +138,9 @@ reused PID can never take the place of the process you were shown.
   runs is not entered, and a file that has become a link is not asked about: it is counted with the files
   that could not be read, with the reason `a folder in the path became a link`. No handle is kept between
   steps, so `lockhound` never holds the folder it is asked about.
+- A path typed in full (`C:\dir\name.` or `\\?\C:\dir\name.`) is taken as written, so a name that ends in a
+  dot or a space is its own file. A relative path is joined to the working folder by Windows, which drops a
+  dot or a space at the end of a name: type such a name in full.
 - The Windows lookup of who holds a file takes names, not handles, and it is given each path with `\\?\` in
   front so that a name ending in a dot or a space is taken as written. After the last check there is still
   a moment, a few milliseconds, before Windows opens the name itself. It cannot be closed without holding

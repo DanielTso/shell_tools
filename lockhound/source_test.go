@@ -688,6 +688,46 @@ func TestLiveRecheckLooksJustBeforeEachQuestion(t *testing.T) {
 	}
 }
 
+// A name that ends in a dot is its own file. GetFullPathName, which filepath.Abs
+// calls, drops the dot, so a typed absolute path is not given to it.
+func TestLiveResolveTargetKeepsANameEndingInADot(t *testing.T) {
+	root := tempRoot(t)
+	mk := func(rel string, dir bool) string {
+		p := filepath.Join(root, rel)
+		var err error
+		if dir {
+			err = os.Mkdir(`\\?\`+p, 0o700)
+		} else {
+			err = os.WriteFile(`\\?\`+p, []byte("x"), 0o600)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Remove(`\\?\` + p) })
+		return p
+	}
+	plain, dotted := mk("rep.txt", false), mk("rep.txt.", false)
+	plainDir, dottedDir := mk("build", true), mk("build.", true)
+	for _, c := range []struct {
+		typed, want string
+		folder      bool
+	}{
+		{dotted, dotted, false},
+		{`\\?\` + dotted, dotted, false},
+		{plain, plain, false},
+		{`\\?\` + plain, plain, false},
+		{dottedDir, dottedDir, true},
+		{`\\?\` + dottedDir, dottedDir, true},
+		{plainDir, plainDir, true},
+		{strings.ReplaceAll(dotted, `\`, `/`), dotted, false},
+	} {
+		got, err := ResolveTarget(c.typed)
+		if err != nil || got.Path != c.want || got.Folder != c.folder {
+			t.Errorf("%q: got %+v %v, want %q", c.typed, got, err, c.want)
+		}
+	}
+}
+
 func TestLiveProcessesAreReadable(t *testing.T) {
 	ps, err := newWinSource().Processes()
 	if err != nil {
