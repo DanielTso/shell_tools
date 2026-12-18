@@ -60,9 +60,10 @@ func (e repoSettingsError) Error() string {
 }
 
 const (
-	stateLimit = 10 * time.Second // for all the git commands of one repo together
-	fetchLimit = 60 * time.Second
-	stateSlots = 8
+	stateLimit   = 10 * time.Second // for all the git commands of one repo together
+	fetchLimit   = 60 * time.Second
+	stateSlots   = 8
+	findGitLimit = 10 * time.Second
 )
 
 // gitSource runs the real git. Every git command goes through its git method,
@@ -77,10 +78,11 @@ type gitSource struct {
 
 // newGitSource finds git on PATH.
 func newGitSource(cfg Config) (*gitSource, error) {
-	// Only git.exe: a git.cmd or git.bat found first on PATH would be a script.
-	exe, err := exec.LookPath("git.exe")
-	if err != nil || !strings.EqualFold(filepath.Ext(exe), ".exe") {
-		return nil, errors.New("git was not found on PATH. Install Git for Windows, then try again.")
+	ctx, cancel := context.WithTimeout(context.Background(), findGitLimit)
+	defer cancel()
+	exe, err := findGit(ctx, exec.LookPath)
+	if err != nil {
+		return nil, err
 	}
 	return &gitSource{
 		cfg: cfg, exe: exe, limit: stateLimit, fetchLimit: fetchLimit,
@@ -95,7 +97,11 @@ func (g *gitSource) Find(ctx context.Context) ([]Repo, []error) { return Find(ct
 // looks.
 func (g *gitSource) git(ctx context.Context, repo string, force []setting, reading bool, args ...string) ([]byte, error) {
 	full := append([]string{"--no-optional-locks", "-C", repo}, args...)
-	out, stderr, err := runJob(ctx, g.exe, full, gitEnv(os.Environ(), repo, force, reading))
+	limit := 0 // a fetch needs ssh and a login helper, so it cannot run in a one-process job
+	if reading {
+		limit = 1 // nothing can start: no filter, hook, pager, helper or second git
+	}
+	out, stderr, err := runJob(ctx, limit, "", g.exe, full, gitEnv(os.Environ(), repo, force, reading))
 	if err == nil {
 		return out, nil
 	}

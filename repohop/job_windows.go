@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -28,13 +30,19 @@ const jobWaitDelay = 2 * time.Second
 // returns, so nothing is left behind. The program never runs outside the job:
 // it is created suspended, put in the job, and only then resumed.
 //
+// limit is how many processes the job may hold at once, the program itself
+// counted; 0 means no limit. With a limit, git cannot start a filter, a hook, a
+// pager or a second git, whatever the repo's settings say: Windows refuses.
+// When the limits cannot be set, nothing is started. dir is the working folder;
+// "" means this program's.
+//
 // When ctx ended, the error is ctx's own, so errors.Is finds DeadlineExceeded
 // or Canceled. A program that exits with an error gives an *exec.ExitError.
-func runJob(ctx context.Context, exe string, args, env []string) (stdout []byte, stderr string, err error) {
+func runJob(ctx context.Context, limit int, dir, exe string, args, env []string) (stdout []byte, stderr string, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
-	job, err := newKillOnCloseJob()
+	job, err := newJob(limit)
 	if err != nil {
 		return nil, "", err
 	}
@@ -43,6 +51,7 @@ func runJob(ctx context.Context, exe string, args, env []string) (stdout []byte,
 	var out, errb bytes.Buffer
 	cmd := exec.CommandContext(ctx, exe, args...)
 	cmd.Env = env
+	cmd.Dir = dir
 	cmd.Stdout, cmd.Stderr = &out, &errb // Stdin stays nil: the null device
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_SUSPENDED | windows.CREATE_NO_WINDOW}
 	cmd.WaitDelay = jobWaitDelay
@@ -84,17 +93,29 @@ func runJob(ctx context.Context, exe string, args, env []string) (stdout []byte,
 	return out.Bytes(), errb.String(), err
 }
 
-// newKillOnCloseJob makes a job object whose processes all end when its last
-// handle is closed.
-func newKillOnCloseJob() (windows.Handle, error) {
+// setJobInfo sets a job's limits. It is a variable so that a test can make it fail.
+var setJobInfo = func(job windows.Handle, info *windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION) error {
+	_, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(info)), uint32(unsafe.Sizeof(*info)))
+	return err
+}
+
+// newJob makes a job object whose processes all end when its last handle is
+// closed. With limit above 0 it also holds at most limit active processes. The
+// limits are set before any process is created, and when that fails there is no
+// job, so the caller starts nothing.
+func newJob(limit int) (windows.Handle, error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return 0, fmt.Errorf("create job object: %w", err)
 	}
 	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
-		uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+	if limit > 0 {
+		info.BasicLimitInformation.LimitFlags |= windows.JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+		info.BasicLimitInformation.ActiveProcessLimit = uint32(limit)
+	}
+	if err := setJobInfo(job, &info); err != nil {
 		windows.CloseHandle(job)
 		return 0, fmt.Errorf("set job object limit: %w", err)
 	}
@@ -143,4 +164,61 @@ func waitForStarts(limit time.Duration) bool {
 		time.Sleep(2 * time.Millisecond)
 	}
 	return true
+}
+
+// errNoSafeGit is shown when no git.exe runs alone in a one-process job.
+func errNoSafeGit(tried ...string) error {
+	return fmt.Errorf("this Git cannot be run safely: no git.exe runs on its own in a one-process job (tried %s). Install Git for Windows, then try again.",
+		strings.Join(tried, " and "))
+}
+
+// findGit returns a git.exe that runs alone in a one-process job (rule 10), so
+// that every reading command can run in one. The git on PATH is tried first. When
+// it is a launcher that starts the real git (Git for Windows' cmd\git.exe), the
+// real one is looked for where the launcher says its programs are:
+// <exec-path>\..\..\bin\git.exe. When no git works so, there is none: a git is
+// never run without the limit.
+func findGit(ctx context.Context, lookPath func(string) (string, error)) (string, error) {
+	// Only git.exe: a git.cmd or git.bat found first on PATH would be a script.
+	p, err := lookPath("git.exe")
+	if err != nil || !strings.EqualFold(filepath.Ext(p), ".exe") {
+		return "", errors.New("git was not found on PATH. Install Git for Windows, then try again.")
+	}
+	dir, err := windows.GetSystemWindowsDirectory()
+	if err != nil {
+		return "", fmt.Errorf("cannot find the Windows folder: %w", err)
+	}
+	// Outside any repo, and with the same cleaned environment as every command.
+	env := gitEnv(os.Environ(), dir, nil, true)
+	run := func(exe string, limit int, args ...string) (string, bool) {
+		out, _, err := runJob(ctx, limit, dir, exe, args, env)
+		return string(out), err == nil
+	}
+	works := func(exe string) bool {
+		out, ok := run(exe, 1, "version")
+		return ok && strings.HasPrefix(out, "git version ")
+	}
+	if works(p) {
+		return p, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	candidate := ""
+	if out, ok := run(p, 2, "--exec-path"); ok {
+		execPath := strings.TrimRight(filepath.FromSlash(strings.TrimRight(out, "\r\n")), `\`)
+		if execPath != "" {
+			candidate = filepath.Clean(filepath.Join(execPath, "..", "..", "bin", "git.exe"))
+			if st, err := os.Stat(candidate); err == nil && st.Mode().IsRegular() && works(candidate) {
+				return candidate, nil
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if candidate == "" {
+		return "", errNoSafeGit(p)
+	}
+	return "", errNoSafeGit(p, candidate)
 }

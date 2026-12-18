@@ -55,7 +55,7 @@ func TestRunJobEndsChildProcesses(t *testing.T) {
 		out := filepath.Join(tempDir(t), "pids")
 		ctx, cancel := context.WithTimeout(context.Background(), limit)
 		start := time.Now()
-		_, _, err = runJob(ctx, os.Args[0], nil, helperEnv("hang", out))
+		_, _, err = runJob(ctx, 0, "", os.Args[0], nil, helperEnv("hang", out))
 		elapsed = time.Since(start)
 		cancel()
 		if _, serr := os.Stat(out); serr != nil {
@@ -95,7 +95,7 @@ func TestRunJobCancelled(t *testing.T) {
 	out := filepath.Join(tempDir(t), "rec")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, _, err := runJob(ctx, os.Args[0], []string{"x"}, helperEnv("record", out))
+	_, _, err := runJob(ctx, 0, "", os.Args[0], []string{"x"}, helperEnv("record", out))
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error %v", err)
 	}
@@ -109,12 +109,12 @@ func TestRunJobOutputAndExit(t *testing.T) {
 	if err != nil {
 		t.Fatal("git is not installed")
 	}
-	stdout, stderr, err := runJob(context.Background(), git, []string{"--version"}, os.Environ())
+	stdout, stderr, err := runJob(context.Background(), 0, "", git, []string{"--version"}, os.Environ())
 	if err != nil || !strings.HasPrefix(string(stdout), "git version") || stderr != "" {
 		t.Fatalf("stdout %q stderr %q err %v", stdout, stderr, err)
 	}
 	missing := filepath.Join(tempDir(t), "nothing here")
-	stdout, stderr, err = runJob(context.Background(), git, []string{"-C", missing, "status"}, os.Environ())
+	stdout, stderr, err = runJob(context.Background(), 0, "", git, []string{"-C", missing, "status"}, os.Environ())
 	var ee *exec.ExitError
 	if !errors.As(err, &ee) || ee.ExitCode() == 0 {
 		t.Fatalf("error %v", err)
@@ -125,7 +125,7 @@ func TestRunJobOutputAndExit(t *testing.T) {
 	// Arguments arrive unchanged, whatever characters they hold.
 	rec := filepath.Join(tempDir(t), "rec")
 	arg := "a&b %PATH% ^x \"q\" it's"
-	if _, _, err := runJob(context.Background(), os.Args[0], []string{arg, "two words"}, helperEnv("record", rec)); err != nil {
+	if _, _, err := runJob(context.Background(), 0, "", os.Args[0], []string{arg, "two words"}, helperEnv("record", rec)); err != nil {
 		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(rec)
@@ -135,7 +135,7 @@ func TestRunJobOutputAndExit(t *testing.T) {
 }
 
 func TestRunJobProgramNotFound(t *testing.T) {
-	_, _, err := runJob(context.Background(), filepath.Join(tempDir(t), "nope.exe"), nil, os.Environ())
+	_, _, err := runJob(context.Background(), 0, "", filepath.Join(tempDir(t), "nope.exe"), nil, os.Environ())
 	if err == nil {
 		t.Fatal("no error")
 	}
@@ -150,7 +150,7 @@ func TestWaitForStartsWaitsForAProcessNotYetInItsJob(t *testing.T) {
 	t.Cleanup(func() { afterStartHook = nil })
 	out := filepath.Join(tempDir(t), "rec")
 	go func() {
-		_, _, err := runJob(context.Background(), os.Args[0], []string{"x"}, helperEnv("record", out))
+		_, _, err := runJob(context.Background(), 0, "", os.Args[0], []string{"x"}, helperEnv("record", out))
 		returned <- err
 	}()
 	select {
@@ -186,14 +186,161 @@ func TestWaitForStartsWaitsForAProcessNotYetInItsJob(t *testing.T) {
 }
 
 func TestWaitForStartsWhenAStartFails(t *testing.T) {
-	runJob(context.Background(), filepath.Join(tempDir(t), "nope.exe"), nil, os.Environ())
+	runJob(context.Background(), 0, "", filepath.Join(tempDir(t), "nope.exe"), nil, os.Environ())
 	if !waitForStarts(time.Second) {
 		t.Fatal("a failed start is still counted")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	runJob(ctx, os.Args[0], nil, os.Environ())
+	runJob(ctx, 0, "", os.Args[0], nil, os.Environ())
 	if !waitForStarts(time.Second) {
 		t.Fatal("a cancelled start is still counted")
+	}
+}
+
+// ---- the one-process limit, and finding the real git ----
+
+func TestJobLimitStopsASecondProcess(t *testing.T) {
+	// Under a limit of 1 the helper cannot start its copy of itself. Either it
+	// fails before it writes its PIDs, or the copy it started is not alive.
+	out := filepath.Join(tempDir(t), "pids-limited")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, _, err := runJob(ctx, 1, "", os.Args[0], nil, helperEnv("hang", out))
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("the helper kept running under a limit of one process")
+	}
+	if _, serr := os.Stat(out); serr == nil {
+		_, child := readPIDs(t, out)
+		if alive(child) {
+			t.Errorf("the second process %d is alive under a limit of one", child)
+		}
+	}
+	// Control: with no limit the copy starts, so the test can fail.
+	for attempt, limit := range []time.Duration{3 * time.Second, 15 * time.Second} {
+		free := filepath.Join(tempDir(t), "pids-free")
+		ctx, cancel := context.WithTimeout(context.Background(), limit)
+		runJob(ctx, 0, "", os.Args[0], nil, helperEnv("hang", free))
+		cancel()
+		if _, serr := os.Stat(free); serr != nil {
+			t.Logf("attempt %d: no PIDs within %v", attempt, limit)
+			continue
+		}
+		return
+	}
+	t.Fatal("control: even with no limit the helper never started its copy, so the test proves nothing")
+}
+
+func TestJobLimitOfTwoAllowsTheLauncherPattern(t *testing.T) {
+	// a limit of 2 lets one program start one more, which is how --exec-path is asked of a launcher
+	free := filepath.Join(tempDir(t), "pids")
+	for _, limit := range []time.Duration{3 * time.Second, 15 * time.Second} {
+		ctx, cancel := context.WithTimeout(context.Background(), limit)
+		runJob(ctx, 2, "", os.Args[0], nil, helperEnv("hang", free))
+		cancel()
+		if _, serr := os.Stat(free); serr == nil {
+			return
+		}
+	}
+	t.Fatal("two processes could not run under a limit of two")
+}
+
+func TestNoGitWithoutTheLimit(t *testing.T) {
+	old := setJobInfo
+	boom := errors.New("cannot set the job limits")
+	setJobInfo = func(windows.Handle, *windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION) error { return boom }
+	t.Cleanup(func() { setJobInfo = old })
+	out := filepath.Join(tempDir(t), "rec")
+	_, _, err := runJob(context.Background(), 1, "", os.Args[0], []string{"x"}, helperEnv("record", out))
+	if !errors.Is(err, boom) {
+		t.Fatalf("error %v", err)
+	}
+	if _, serr := os.Stat(out); serr == nil {
+		t.Fatal("the program ran although the job could not be limited")
+	}
+	if !waitForStarts(time.Second) {
+		t.Error("a start that never happened is still counted")
+	}
+}
+
+func TestRunJobUsesTheFolderGiven(t *testing.T) {
+	dir := tempDir(t)
+	out := filepath.Join(tempDir(t), "cwd")
+	t.Setenv("REPOHOP_TEST_MODE", "cwd")
+	t.Setenv("REPOHOP_TEST_OUT", out)
+	if _, _, err := runJob(context.Background(), 0, dir, os.Args[0], nil, os.Environ()); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(out)
+	if !strings.EqualFold(string(data), dir) {
+		t.Errorf("ran in %q, want %q", data, dir)
+	}
+}
+
+// gitLauncher is the cmd\git.exe of a standard Git for Windows install, which is
+// a launcher that cannot run alone in a one-process job. It skips the test when
+// this machine's git is laid out differently.
+func gitLauncher(t *testing.T) string {
+	t.Helper()
+	exe, err := exec.LookPath("git.exe")
+	if err != nil {
+		t.Skip("git.exe is not on PATH")
+	}
+	out, err := exec.Command(exe, "--exec-path").Output()
+	if err != nil {
+		t.Skip("git --exec-path failed")
+	}
+	execPath := filepath.FromSlash(strings.TrimSpace(string(out)))
+	launcher := filepath.Join(execPath, "..", "..", "..", "cmd", "git.exe")
+	if st, err := os.Stat(launcher); err != nil || !st.Mode().IsRegular() {
+		t.Skipf("there is no launcher at %s on this machine", launcher)
+	}
+	return filepath.Clean(launcher)
+}
+
+func TestRealGitIsFound(t *testing.T) {
+	launcher := gitLauncher(t)
+	found, err := findGit(context.Background(), func(string) (string, error) { return launcher, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.EqualFold(found, launcher) {
+		t.Fatalf("the launcher %s was kept, but it cannot run alone in a one-process job", launcher)
+	}
+	out, _, err := runJob(context.Background(), 1, "", found, []string{"version"}, os.Environ())
+	if err != nil || !strings.HasPrefix(string(out), "git version ") {
+		t.Errorf("%s: %q %v", found, out, err)
+	}
+}
+
+func TestFindGitKeepsAGitThatWorksAlone(t *testing.T) {
+	launcher := gitLauncher(t)
+	alone, err := findGit(context.Background(), func(string) (string, error) { return launcher, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := findGit(context.Background(), func(string) (string, error) { return alone, nil })
+	if err != nil || !strings.EqualFold(again, alone) {
+		t.Errorf("got %q %v, want %q", again, err, alone)
+	}
+}
+
+func TestFindGitSaysWhenNothingWorks(t *testing.T) {
+	dir := tempDir(t)
+	exe := filepath.Join(dir, "git.exe")
+	copyFile(t, os.Args[0], exe)
+	t.Setenv("REPOHOP_TEST_MODE", "exit3")
+	_, err := findGit(context.Background(), func(string) (string, error) { return exe, nil })
+	if err == nil || !strings.Contains(err.Error(), "cannot be run safely") {
+		t.Fatalf("error %v", err)
+	}
+	// not found at all, and not an .exe
+	if _, err := findGit(context.Background(), func(string) (string, error) { return "", errors.New("no") }); err == nil ||
+		!strings.Contains(err.Error(), "not found on PATH") {
+		t.Errorf("not on PATH: %v", err)
+	}
+	if _, err := findGit(context.Background(), func(string) (string, error) { return filepath.Join(dir, "git.cmd"), nil }); err == nil ||
+		!strings.Contains(err.Error(), "not found on PATH") {
+		t.Errorf("a script: %v", err)
 	}
 }
