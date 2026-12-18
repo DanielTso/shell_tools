@@ -10,6 +10,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/DanielTso/shell_tools/internal/locks"
+	"github.com/DanielTso/shell_tools/internal/nolink"
 	"github.com/DanielTso/shell_tools/internal/winproc"
 )
 
@@ -142,11 +143,39 @@ func (s *winSource) Processes() (Processes, error) {
 	return snap, nil
 }
 
-// Exists says whether path exists. Only "not found" means no: a path that cannot
-// be read is not claimed to be gone.
+// Exists says whether path exists, by looking it up in the listing of its folder
+// through open handles. Only "not found" means no. A link or an online-only part
+// on the way, a name that cannot be checked, or any other error means yes: a path
+// that cannot be read is not claimed to be gone, and nothing is opened that
+// could be a link or a file that is not on this PC.
 func (s *winSource) Exists(path string) bool {
-	_, err := attributes(path)
-	return !(errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND))
+	rootText, parts, ok := splitRoot(path)
+	if !ok {
+		return true
+	}
+	cur, err := winLinks{}.root(rootText)
+	if err != nil {
+		// A drive that is not there is gone. Anything else about the drive is not known.
+		return !(errors.Is(err, windows.ERROR_PATH_NOT_FOUND) || errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_INVALID_DRIVE))
+	}
+	defer func() { cur.close() }()
+	for i, part := range parts {
+		n := cur.(*winNode)
+		if i == len(parts)-1 {
+			_, err := n.h.Entry(part) // looked up, not opened
+			return !errors.Is(err, nolink.ErrNotFound)
+		}
+		next, err := n.child(part)
+		if err != nil {
+			return !errors.Is(err, windows.ERROR_FILE_NOT_FOUND)
+		}
+		cur.close()
+		cur = next
+		if a, tag := cur.info(); nolink.IsLink(a, tag) || a&onlineOnlyAttrs != 0 {
+			return true // it cannot be looked below, and it is not claimed to be gone
+		}
+	}
+	return true
 }
 
 // Canonical returns the true path of a folder, or "" when it cannot be told. Windows keeps a process's working
@@ -241,7 +270,7 @@ func ResolveTarget(arg string) (Target, error) {
 	if r.Online {
 		// Nothing below an online-only part is looked at: the part itself is named in
 		// full, as its folder lists it, and what came after it is kept as given.
-		return Target{Path: r.Path, Folder: r.Folder(), OnlineOnly: true}, nil
+		return Target{Path: r.Path, Folder: r.Folder(), OnlineOnly: true, Looked: r.Below}, nil
 	}
 	path := r.Path
 	if r.True != "" { // the true path of the handle: letter case and short names made true
@@ -250,7 +279,7 @@ func ResolveTarget(arg string) (Target, error) {
 		}
 		path = r.True
 	}
-	return Target{Path: path, Folder: r.Folder()}, nil
+	return Target{Path: path, Folder: r.Folder(), Looked: path}, nil
 }
 
 var _ Source = (*winSource)(nil)

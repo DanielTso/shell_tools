@@ -392,7 +392,7 @@ type answer struct {
 // cannot answer, it returns an error and the caller keeps what it has.
 func DoRecheck(ctx context.Context, src Source, t Target, env Env, known []Finding) (Recheck, error) {
 	r := Recheck{Old: append([]Finding(nil), known...)}
-	if !src.Exists(t.Path) {
+	if !src.Exists(t.looked()) {
 		r.Gone = true
 		return r, nil
 	}

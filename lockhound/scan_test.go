@@ -34,6 +34,7 @@ type fakeSource struct {
 	psErr  error
 	canon  map[string]string
 	gone   bool
+	exists []string // every path Exists was asked about
 
 	calls       [][]string // every Holders call, in order
 	psCalls     int
@@ -152,7 +153,12 @@ func (f *fakeSource) Canonical(folder string) string {
 	return folder
 }
 
-func (f *fakeSource) Exists(string) bool { f.mu.Lock(); defer f.mu.Unlock(); return !f.gone }
+func (f *fakeSource) Exists(path string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.exists = append(f.exists, path)
+	return !f.gone
+}
 
 func (f *fakeSource) askedAbout(path string) bool {
 	f.mu.Lock()
@@ -819,6 +825,26 @@ func TestRecheckReportsTargetGone(t *testing.T) {
 	r, err := DoRecheck(ctxBG, f, Target{Path: root, Folder: true}, env, []Finding{knownFinding(t, ps, 10, root+`\a.txt`)})
 	if err != nil || !r.Gone || len(r.Now) != 0 {
 		t.Fatalf("recheck %+v err %v", r, err)
+	}
+}
+
+// The recheck asks "does it still exist" about the part that was looked at, and
+// never about a path with an unread part in it.
+func TestOnlineOnlyTargetIsNotAskedBelow(t *testing.T) {
+	ps := scanProcs()
+	f := newFake(ps)
+	tgt := Target{Path: `C:\od\cloud\deep\f.txt`, Looked: `C:\od\cloud`, OnlineOnly: true}
+	if _, err := DoRecheck(ctxBG, f, tgt, env, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(f.exists, []string{`C:\od\cloud`}) {
+		t.Fatalf("Exists was asked about %q", f.exists)
+	}
+	// A target made by hand without Looked is looked at as a whole.
+	f = newFake(ps)
+	DoRecheck(ctxBG, f, Target{Path: root, Folder: true}, env, nil)
+	if !reflect.DeepEqual(f.exists, []string{root}) {
+		t.Fatalf("Exists was asked about %q", f.exists)
 	}
 }
 

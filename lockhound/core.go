@@ -25,6 +25,19 @@ type Target struct {
 	Path       string
 	Folder     bool
 	OnlineOnly bool // a file that is not on this PC, so it is never opened
+	// Looked is the part of Path that was looked at. It is the same as Path,
+	// except below an online-only part: then it is that part, and Path keeps what
+	// was typed after it. Nothing is ever asked about a path with an unread part in
+	// it. Empty means the same as Path.
+	Looked string
+}
+
+// looked is Looked, or Path when it is not set.
+func (t Target) looked() string {
+	if t.Looked == "" {
+		return t.Path
+	}
+	return t.Looked
 }
 
 // Entry is one name in a folder.

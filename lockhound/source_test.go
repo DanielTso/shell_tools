@@ -365,9 +365,54 @@ func TestResolveTargetOnlineOnlyIsNotOpened(t *testing.T) {
 func TestLiveExists(t *testing.T) {
 	root := tempRoot(t)
 	f := writeFile(t, filepath.Join(root, "a.txt"))
+	deep := writeFile(t, filepath.Join(root, "real", "deep", "b.txt"))
+	mkJunction(t, filepath.Join(root, "link"), filepath.Join(root, "real"))
 	src := newWinSource()
-	if !src.Exists(f) || !src.Exists(root) || src.Exists(filepath.Join(root, "nope.txt")) || src.Exists(filepath.Join(root, "nope", "x")) {
-		t.Error("Exists is wrong")
+	for _, p := range []string{f, root, deep, filepath.Join(root, "real", "deep"), filepath.Join(root, "link"),
+		filepath.Join(root, "link", "deep", "b.txt"), // below a junction: a link on the way is not claimed to be gone
+		strings.ToUpper(f), root + `\`} {
+		if !src.Exists(p) {
+			t.Errorf("Exists(%q) is false", p)
+		}
+	}
+	for _, p := range []string{filepath.Join(root, "nope.txt"), filepath.Join(root, "nope", "x"), filepath.Join(root, "real", "nope", "x", "y")} {
+		if src.Exists(p) {
+			t.Errorf("Exists(%q) is true", p)
+		}
+	}
+	if src.Exists(`Q:\no-such-drive-for-lockhound-test`) && driveLetterIsFree('Q') {
+		t.Error("a drive that is not there exists")
+	}
+}
+
+func driveLetterIsFree(l byte) bool {
+	mask, err := windows.GetLogicalDrives()
+	return err == nil && mask&(1<<(l-'A')) == 0
+}
+
+// A target below an online-only part keeps the part that was looked at apart
+// from what was typed after it. Nothing below that part is looked at.
+func TestResolveTargetKeepsTheLookedAtPart(t *testing.T) {
+	root := tempRoot(t)
+	cloud := offlineFolder(t, root, "cloud")
+	typed := filepath.Join(cloud, "deep", "f.txt")
+	got, err := ResolveTarget(typed)
+	if err != nil || !got.OnlineOnly {
+		t.Fatalf("got %+v %v", got, err)
+	}
+	if got.Looked != cloud {
+		t.Errorf("Looked %q, want %q", got.Looked, cloud)
+	}
+	if !strings.EqualFold(got.Path, typed) {
+		t.Errorf("Path %q, want %q", got.Path, typed)
+	}
+	// An ordinary target is looked at as a whole.
+	file := writeFile(t, filepath.Join(root, "plain", "p.txt"))
+	if got, err = ResolveTarget(file); err != nil || got.OnlineOnly || got.Looked != got.Path || got.Path != file {
+		t.Errorf("ordinary file: %+v %v", got, err)
+	}
+	if got, err = ResolveTarget(cloud); err != nil || !got.OnlineOnly || got.Looked != cloud || got.Path != cloud {
+		t.Errorf("the online-only folder itself: %+v %v", got, err)
 	}
 }
 
