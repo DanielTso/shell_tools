@@ -17,12 +17,39 @@ go build ./...
 
 `repohop`'s tests take about two minutes. Give them a long timeout.
 
+```powershell
+go test ./portreaper -run TestName -v       # one test
+go vet -tags e2e ./e2e                      # the plain gate does not compile the e2e package
+go test -tags e2e -count=1 ./e2e            # screen tests; they build the tools themselves
+./scripts/build.ps1 -Version 0.1.0 -Out dist -Package   # release files; -Out must be empty or new
+```
+
+The module is `github.com/DanielTso/shell_tools`, Go 1.27, 64-bit Windows only, no cgo. `--version` prints the
+value stamped with `-X github.com/DanielTso/shell_tools/internal/cli.stamp=<version>`, else the module version.
+CI (`.github/workflows/ci.yml`) runs the gate, `scripts/e2e.ps1` and the e2e tests. Pushing a `v*` tag runs
+`release.yml`, which fails unless `CHANGELOG.md` has a `## [<version>]` section.
+
 ## Layout
 
 - `internal/cli`: exit codes, JSON output, confirmation, version
 - `internal/ui`: theme, keys, table, dialogs
-- `internal/winproc`: reading and safely stopping processes
-- `<tool>/main.go` parses flags, `tui.go` draws, the rest is logic with the Windows calls behind an interface
+- `internal/winproc`: reading and safely stopping processes. Every tool that stops a process goes through its
+  `Terminate`, which also refuses critical processes, service hosts and the tool's own parent chain
+- `internal/locks`: Restart Manager lookups of who holds a file. A lookup opens the file, so never pass it an
+  online-only OneDrive file
+- `e2e/` (build tag `e2e`) and `scripts/e2e.ps1`: tests of the built `.exe` files
+
+Each tool has three layers, with dependencies pointing down only:
+
+- `main.go` parses flags and chooses the TUI or `--json`
+- `tui.go` is the Bubble Tea model. Slow work runs in a `tea.Cmd`, so `Update` and `View` never block, and refresh
+  results carry a sequence number so a late, older result is dropped
+- `core.go` and the other logic files are plain Go. They get their data source as a small interface, so tests use
+  fakes. The Windows calls, or the runs of git, live in `source_windows.go`
+
+Bubble Tea is v2 (`charm.land/bubbletea/v2`), and v1 examples do not match its API. Check `go doc` before using
+one. Keys, confirmations, JSON shape (plain ASCII, camelCase, always an array or an object with one) and exit
+codes (`0` ok, `1` failed, `2` bad usage, `3` cancelled) are shared, and listed in `docs/ARCHITECTURE.md`.
 
 ## Rules that protect the person running this
 

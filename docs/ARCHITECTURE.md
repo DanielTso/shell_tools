@@ -197,7 +197,8 @@ a shared change reports it instead of making it.
 | Building | Sonnet 5.5, one per tool |
 | Review of code that kills processes or writes PATH | Opus 5.5, separate from the builder |
 
-The orchestrator is whichever model the main session runs, so switch with `/model` before phase 0.
+The main session's model is set in `.claude/settings.json`, and the agent files in `.claude/agents/` set the
+others, so nobody switches models by hand.
 
 ## Risks
 
