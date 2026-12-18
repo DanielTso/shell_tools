@@ -561,3 +561,290 @@ func (p *gitPlace) changed(fs repoFS) (bool, error) {
 	}
 	return false, nil
 }
+
+// ---- the index and submodules (rules 14 and 15) ----
+
+type indexEntry struct{ Mode, Name string }
+
+// parseIndex reads `git ls-files --stage -z`: records "<mode> <id> <stage>\t<name>",
+// each ended by a NUL. The name is everything after the first tab.
+func parseIndex(out []byte) ([]indexEntry, error) {
+	var es []indexEntry
+	records := strings.Split(string(out), "\x00")
+	for i, rec := range records {
+		if rec == "" && i == len(records)-1 {
+			continue
+		}
+		meta, name, ok := strings.Cut(rec, "\t")
+		mode, _, _ := strings.Cut(meta, " ")
+		if !ok || len(mode) != 6 || strings.Trim(mode, "01234567") != "" {
+			return nil, fmt.Errorf("git gave an unreadable index record: %s", cutText(rec))
+		}
+		es = append(es, indexEntry{Mode: mode, Name: name})
+	}
+	return es, nil
+}
+
+// checkIndexNames is rule 14: every name in the index must be a plain relative
+// name. A name outside the repo, or one that Windows cannot hold, would make git
+// look at a place that the repo does not own.
+func checkIndexNames(es []indexEntry) error {
+	for _, e := range es {
+		if !indexNameOK(e.Mode, e.Name) {
+			return refuse(reasonIndexName, "the index names a file outside the repo, or one Windows cannot hold: %s", cutText(e.Name))
+		}
+	}
+	return nil
+}
+
+// checkSubmoduleFolders is rule 15: every submodule that is checked out gets
+// rules 1 to 6 for its own folder, because status opens it and follows its .git
+// file. The files that were read are added to p, for rule 19.
+func checkSubmoduleFolders(ctx context.Context, fs repoFS, p *gitPlace, es []indexEntry) error {
+	n := 0
+	for _, e := range es {
+		if e.Mode != "160000" {
+			continue
+		}
+		if n++; n > maxSubmodules {
+			return refuse(reasonTooBig, "this repo has more than %d submodules, which is too many to check", maxSubmodules)
+		}
+	}
+	for _, e := range es {
+		if e.Mode != "160000" {
+			continue
+		}
+		dir := p.Repo + `\` + strings.ReplaceAll(e.Name, "/", `\`)
+		info, err := fs.Look(dir + `\.git`)
+		if err == nil && info.Kind == kindMissing {
+			continue // not checked out
+		}
+		var sub *gitPlace
+		if err == nil {
+			sub, err = checkGitData(ctx, fs, dir)
+		}
+		if err != nil {
+			var nc notCheckedError
+			if errors.As(err, &nc) {
+				return notCheckedError{Reason: nc.Reason, Text: "submodule " + cutText(e.Name) + ": " + nc.Text}
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			nc = refuseFor(err, dir)
+			return notCheckedError{Reason: nc.Reason, Text: "submodule " + cutText(e.Name) + ": " + nc.Text}
+		}
+		for path, sum := range sub.files {
+			p.files[path] = sum
+		}
+		p.Legacy = append(p.Legacy, sub.Legacy...)
+	}
+	return nil
+}
+
+// ---- the work folder and new files (rules 16 and 17) ----
+
+// maxWorkEntries is how many files and folders the work folder may hold before
+// new files are not counted. It is a variable so that tests can lower it.
+var maxWorkEntries = 300000
+
+// checkWorkFolder decides whether git may look for new files. To count them git
+// walks the work folder, and reads any .git it meets in a new folder, so this
+// walks it first, by names, entering no link and no .git folder. A refusal is the
+// error. note is "" when new files can be counted, and otherwise says why not: a
+// link that leads out of the repo, too many entries, or a part that could not be
+// read.
+func checkWorkFolder(ctx context.Context, fs repoFS, p *gitPlace) (note string, err error) {
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var problem error
+	over := false
+	left := maxWorkEntries
+	setNote := func(s string) {
+		if note == "" {
+			note = s
+		}
+	}
+	stop := func(err error) bool {
+		if problem == nil {
+			problem = err
+			cancel()
+		}
+		return false
+	}
+	werr := fs.Walk(wctx, p.Repo, func(rel string, e dirEntry) bool {
+		if problem != nil || over {
+			return false
+		}
+		if strings.EqualFold(e.Name, ".git") {
+			if strings.EqualFold(rel, ".git") {
+				return false // the repo's own, already checked
+			}
+			dir := p.Repo
+			if i := strings.LastIndex(rel, `\`); i >= 0 {
+				dir = p.Repo + `\` + rel[:i]
+			}
+			if err := checkNestedGit(fs, p.Repo, dir); err != nil {
+				return stop(err)
+			}
+			return false
+		}
+		if left--; left < 0 {
+			over = true
+			setNote(fmt.Sprintf("this repo has more than %s files and folders", withCommas(maxWorkEntries)))
+			cancel()
+			return false
+		}
+		if e.Kind == kindLink {
+			path := p.Repo + `\` + rel
+			info, err := fs.Look(path)
+			if err != nil {
+				return stop(refuseFor(err, path))
+			}
+			if info.Kind != kindLink { // it changed since it was listed
+				return stop(refuse(reasonChanged, "the repo changed while it was being read; press r to read it again"))
+			}
+			out, err := linkLeadsOut(p.Repo, path, info)
+			if err != nil {
+				return stop(err)
+			}
+			if out {
+				setNote(cutText(rel) + " is a link that leads out of this repo")
+			}
+			return false
+		}
+		return e.Kind == kindFolder
+	})
+	switch {
+	case problem != nil:
+		return "", problem
+	case over:
+		return note, nil
+	case ctx.Err() != nil:
+		return "", ctx.Err()
+	case werr != nil:
+		var onWay linkOnWayError
+		if errors.As(werr, &onWay) {
+			return "", refuseFor(werr, p.Repo)
+		}
+		setNote(fmt.Sprintf("%s could not be read: %v", cutText(showPath(p.Repo, p.Repo)), werr))
+	}
+	return note, nil
+}
+
+// checkNestedGit looks at what git would look at in a folder of the work tree
+// that has a .git, and at nothing more: when git finds a .git file it follows
+// its gitdir line, and when it finds a .git folder it probes HEAD, objects and
+// refs, and a commondir. Something missing or incomplete is fine, because git
+// then takes the folder for an ordinary one.
+func checkNestedGit(fs repoFS, repo, dir string) error {
+	dotGit := dir + `\.git`
+	info, err := fs.Look(dotGit)
+	if err != nil {
+		return refuseFor(err, dotGit)
+	}
+	nested := dotGit
+	switch info.Kind {
+	case kindMissing:
+		return nil
+	case kindLink:
+		return refuse(reasonLink, linkSentence, cutText(showPath(repo, dotGit)))
+	case kindFile:
+		data, err := fs.Read(dotGit, smallFileLimit)
+		switch {
+		case errors.Is(err, errAbsent):
+			return nil
+		case err != nil:
+			return refuseFor(err, dotGit)
+		}
+		text, ok := strings.CutPrefix(trimLineEnds(string(data)), "gitdir: ")
+		if !ok {
+			return nil // not a repo to git
+		}
+		if nested, err = pathFromFile(repo, dotGit, dir, text); err != nil {
+			return err
+		}
+	}
+	info, err = fs.Look(nested)
+	if err != nil {
+		return refuseFor(err, nested)
+	}
+	switch info.Kind {
+	case kindLink:
+		return refuse(reasonLink, linkSentence, cutText(showPath(repo, nested)))
+	case kindFolder:
+	default:
+		return nil
+	}
+	for _, name := range []string{"HEAD", "commondir", "objects", "refs"} {
+		if err := notLink(fs, repo, nested+`\`+name); err != nil {
+			return err
+		}
+	}
+	commondir := nested + `\commondir`
+	data, err := fs.Read(commondir, smallFileLimit)
+	switch {
+	case errors.Is(err, errAbsent), errors.Is(err, errNotFile):
+		return nil
+	case err != nil:
+		return refuseFor(err, commondir)
+	}
+	common, err := pathFromFile(repo, commondir, nested, trimLineEnds(string(data)))
+	if err != nil {
+		return err
+	}
+	for _, path := range []string{common, common + `\objects`, common + `\refs`} {
+		if err := notLink(fs, repo, path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// notLink refuses a path that is a link, or has one on the way. Anything else,
+// missing included, is fine.
+func notLink(fs repoFS, repo, path string) error {
+	info, err := fs.Look(path)
+	if err != nil {
+		return refuseFor(err, path)
+	}
+	if info.Kind == kindLink {
+		return refuse(reasonLink, linkSentence, cutText(showPath(repo, path)))
+	}
+	return nil
+}
+
+// linkLeadsOut reads a link's stored target. out is true when it is a link to a
+// folder that is outside repo. A target that is not a relative path or a drive
+// path (\??\X:\...) cannot be judged: \??\UNC\, \Device\, \??\Volume{ and
+// \GLOBAL??\ are all refused, and so is a target that could not be read.
+func linkLeadsOut(repo, linkPath string, e entryInfo) (out bool, err error) {
+	bad := func() (bool, error) {
+		return false, refuse(reasonLink, "%s is a link to a place that cannot be checked", cutText(showPath(repo, linkPath)))
+	}
+	if e.Target == "" {
+		return bad()
+	}
+	folder := linkPath
+	if i := strings.LastIndex(folder, `\`); i > 0 {
+		folder = folder[:i]
+	}
+	var target string
+	if e.Relative {
+		if target, err = plainPath(folder, e.Target); err != nil {
+			return bad()
+		}
+	} else {
+		rest, ok := strings.CutPrefix(e.Target, `\??\`)
+		if !ok || len(rest) < 3 || !isLetterByte(rest[0]) || rest[1] != ':' || rest[2] != '\\' {
+			return bad()
+		}
+		if target, err = plainPath(folder, rest); err != nil {
+			return bad()
+		}
+	}
+	if !e.Dir {
+		return false, nil
+	}
+	return !isInside(target, repo), nil
+}

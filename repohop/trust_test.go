@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -672,5 +673,388 @@ func TestChangedNoticesEachFile(t *testing.T) {
 		t.Error("a config that became a link was not noticed")
 	} else {
 		asNotChecked(t, err, reasonLink)
+	}
+}
+
+// ---- B7: the index and submodules ----
+
+func TestParseIndex(t *testing.T) {
+	out := "100644 aaaa 0\tREADME.md\x00100644 bbbb 0\tmy file\twith tab.txt\x00160000 cccc 0\tlibs/sub\x00"
+	got, err := parseIndex([]byte(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []indexEntry{{"100644", "README.md"}, {"100644", "my file\twith tab.txt"}, {"160000", "libs/sub"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %q", got)
+	}
+	if got, err := parseIndex(nil); err != nil || len(got) != 0 {
+		t.Errorf("empty: %v %v", got, err)
+	}
+	for _, bad := range []string{"100644 aaaa 0 no tab\x00", "10064 aaaa 0\tx\x00", "abcdef aaaa 0\tx\x00", "100644 aaaa 0\tok\x00junk"} {
+		if _, err := parseIndex([]byte(bad)); err == nil {
+			t.Errorf("%q was accepted", bad)
+		}
+	}
+}
+
+func TestCheckIndexNames(t *testing.T) {
+	for _, name := range []string{`//h/s/x`, `/x`, `C:/x`, `a/../x`, `../x`, `a\b`, `a//b`, `a./b`, `a:b`, ``, "a\nb"} {
+		err := checkIndexNames([]indexEntry{{"100644", "fine.txt"}, {"100644", name}})
+		if err == nil {
+			t.Errorf("%q was accepted", name)
+			continue
+		}
+		asNotChecked(t, err, reasonIndexName)
+	}
+	if err := checkIndexNames([]indexEntry{{"100644", "dir/"}}); err == nil {
+		t.Error(`"dir/" with mode 100644 was accepted`)
+	}
+	ok := []indexEntry{{"100644", "a/b.txt"}, {"100644", "my file.txt"}, {"100644", "caf\u00e9.txt"}, {"100644", "caf\xe9.txt"}, {"040000", "dir/"}, {"160000", "libs/sub"}}
+	if err := checkIndexNames(ok); err != nil {
+		t.Error(err)
+	}
+}
+
+func submoduleFake(gitfile string) *fakeFS {
+	f := newFakeFS()
+	f.plainRepo(`C:\r`)
+	f.file(`C:\r\libs\sub\.git`, gitfile)
+	f.file(`C:\r\.git\modules\libs\sub\HEAD`, "ref: refs/heads/main\n")
+	f.file(`C:\r\.git\modules\libs\sub\config`, "[core]\n")
+	f.folder(`C:\r\.git\modules\libs\sub\objects`)
+	f.folder(`C:\r\.git\modules\libs\sub\refs`)
+	return f
+}
+
+func TestSubmoduleFolderIsChecked(t *testing.T) {
+	es := []indexEntry{{"100644", "README.md"}, {"160000", "libs/sub"}}
+	f := submoduleFake("gitdir: //h/s/x\n")
+	p, err := checkBeforeGit(context.Background(), f, `C:\r`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = checkSubmoduleFolders(context.Background(), f, p, es)
+	if err == nil {
+		t.Fatal("a submodule with a network path was accepted")
+	}
+	asNotChecked(t, err, reasonPath)
+	if !strings.HasPrefix(err.Error(), "submodule libs/sub: ") {
+		t.Errorf("the message does not say which submodule: %v", err)
+	}
+	if f.touchedBelow(`\\h\s`) {
+		t.Error("something at the network path was touched")
+	}
+	// a plain gitdir passes, and its files are kept for the check afterwards
+	g := submoduleFake("gitdir: ../../.git/modules/libs/sub\n")
+	p, _ = checkBeforeGit(context.Background(), g, `C:\r`)
+	if err := checkSubmoduleFolders(context.Background(), g, p, es); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := p.files[`C:\r\libs\sub\.git`]; !ok {
+		t.Errorf("the submodule's files were not kept: %v", p.files)
+	}
+	if _, ok := p.files[`C:\r\.git\modules\libs\sub\config`]; !ok {
+		t.Errorf("the submodule's config was not kept: %v", p.files)
+	}
+	// one that is not checked out has no .git and is skipped
+	h := newFakeFS()
+	h.plainRepo(`C:\r`)
+	h.folder(`C:\r\libs\sub`)
+	p, _ = checkBeforeGit(context.Background(), h, `C:\r`)
+	if err := checkSubmoduleFolders(context.Background(), h, p, es); err != nil {
+		t.Errorf("not checked out: %v", err)
+	}
+	// a link in the submodule's git folder is refused, with the name in front
+	k := submoduleFake("gitdir: ../../.git/modules/libs/sub\n")
+	p, _ = checkBeforeGit(context.Background(), k, `C:\r`)
+	k.link(`C:\r\.git\modules\libs\sub\objects`, `\??\C:\x`, false, true)
+	err = checkSubmoduleFolders(context.Background(), k, p, es)
+	if err == nil || !strings.HasPrefix(err.Error(), "submodule libs/sub: ") {
+		t.Errorf("a link in a submodule's git folder: %v", err)
+	} else {
+		asNotChecked(t, err, reasonLink)
+	}
+}
+
+func TestTooManySubmodulesAreRefused(t *testing.T) {
+	old := maxSubmodules
+	maxSubmodules = 2
+	t.Cleanup(func() { maxSubmodules = old })
+	f := newFakeFS()
+	f.plainRepo(`C:\r`)
+	p, _ := checkBeforeGit(context.Background(), f, `C:\r`)
+	es := []indexEntry{{"160000", "a"}, {"160000", "b"}}
+	if err := checkSubmoduleFolders(context.Background(), f, p, es); err != nil {
+		t.Errorf("exactly the limit: %v", err)
+	}
+	err := checkSubmoduleFolders(context.Background(), f, p, append(es, indexEntry{"160000", "c"}))
+	if err == nil {
+		t.Fatal("three submodules were accepted")
+	}
+	asNotChecked(t, err, reasonTooBig)
+	if !strings.Contains(err.Error(), "more than 2 submodules") {
+		t.Error(err)
+	}
+}
+
+// ---- B8: the work folder and new files ----
+
+func TestWorkFolderWithNothingSpecial(t *testing.T) {
+	f := newFakeFS()
+	f.plainRepo(`C:\r`)
+	f.file(`C:\r\a.txt`, "x")
+	f.file(`C:\r\src\b.txt`, "x")
+	p, _ := checkBeforeGit(context.Background(), f, `C:\r`)
+	note, err := checkWorkFolder(context.Background(), f, p)
+	if err != nil || note != "" {
+		t.Errorf("note %q err %v", note, err)
+	}
+}
+
+func TestWorkWalkDoesNotEnterGitFolders(t *testing.T) {
+	f := newFakeFS()
+	f.plainRepo(`C:\r`)
+	f.file(`C:\r\sub\.git\HEAD`, "x")
+	f.file(`C:\r\sub\.GIT\config`, "x")
+	f.file(`C:\r\sub\file.txt`, "x")
+	p, _ := checkBeforeGit(context.Background(), f, `C:\r`)
+	f.visited = nil // what the checks of the git folders walked is not the work folder walk
+	if _, err := checkWorkFolder(context.Background(), f, p); err != nil {
+		t.Fatal(err)
+	}
+	if f.visitedBelow(`C:\r\.git`) || f.visitedBelow(`C:\r\sub\.git`) {
+		t.Errorf("a .git folder was entered: %v", f.visited)
+	}
+	found := false
+	for _, v := range f.visited {
+		found = found || v == `c:\r\sub\file.txt`
+	}
+	if !found {
+		t.Error("the rest of the work folder was not walked")
+	}
+}
+
+func TestNestedGitFileIsChecked(t *testing.T) {
+	for _, c := range []struct {
+		name, content string
+		bad           reason
+	}{
+		{"a network path", "gitdir: \\\\h\\s\n", reasonPath},
+		{"slashes", "gitdir: //h/s\n", reasonPath},
+		{"a local path to a plain folder", "gitdir: ../other/.git\n", ""},
+		{"not a git file", "hello", ""},
+		{"empty", "", ""},
+	} {
+		f := newFakeFS()
+		f.plainRepo(`C:\r`)
+		f.file(`C:\r\new\.git`, c.content)
+		f.plainRepo(`C:\r\other`)
+		err := checkNestedGit(f, `C:\r`, `C:\r\new`)
+		if c.bad == "" {
+			if err != nil {
+				t.Errorf("%s: %v", c.name, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("%s was accepted", c.name)
+			continue
+		}
+		asNotChecked(t, err, c.bad)
+		if f.touchedBelow(`\\h\s`) {
+			t.Errorf("%s: the network path was touched", c.name)
+		}
+	}
+	f := newFakeFS()
+	f.plainRepo(`C:\r`)
+	f.bigFile(`C:\r\new\.git`, smallFileLimit+1)
+	err := checkNestedGit(f, `C:\r`, `C:\r\new`)
+	if err == nil {
+		t.Fatal("a nested .git over 64 KB was accepted")
+	}
+	asNotChecked(t, err, reasonGitFolder)
+}
+
+func TestNestedGitFolderLinksAreRefused(t *testing.T) {
+	// a nested .git folder whose objects is a link
+	f := newFakeFS()
+	f.plainRepo(`C:\r\new`)
+	f.link(`C:\r\new\.git\objects`, `\??\C:\x`, false, true)
+	err := checkNestedGit(f, `C:\r`, `C:\r\new`)
+	if err == nil {
+		t.Fatal("objects as a link was accepted")
+	}
+	asNotChecked(t, err, reasonLink)
+	// a commondir that names a network path
+	g := newFakeFS()
+	g.plainRepo(`C:\r\new`)
+	g.file(`C:\r\new\.git\commondir`, "//h/s")
+	err = checkNestedGit(g, `C:\r`, `C:\r\new`)
+	if err == nil {
+		t.Fatal("a commondir with a network path was accepted")
+	}
+	asNotChecked(t, err, reasonPath)
+	if g.touchedBelow(`\\h\s`) {
+		t.Error("the network path was touched")
+	}
+	// a nested .git that is itself a link
+	h := newFakeFS()
+	h.plainRepo(`C:\r`)
+	h.link(`C:\r\new\.git`, `\??\C:\x`, false, true)
+	err = checkNestedGit(h, `C:\r`, `C:\r\new`)
+	if err == nil {
+		t.Fatal("a nested .git link was accepted")
+	}
+	asNotChecked(t, err, reasonLink)
+	// a nested .git file whose folder holds a link as HEAD, and one whose commondir folder does
+	k := newFakeFS()
+	k.file(`C:\r\new\.git`, "gitdir: gd\n")
+	k.plainRepo(`C:\r\new\x`)
+	k.link(`C:\r\new\gd`, `\??\C:\x`, false, true)
+	if err := checkNestedGit(k, `C:\r`, `C:\r\new`); err == nil {
+		t.Error("a gitdir behind a link was accepted")
+	} else {
+		asNotChecked(t, err, reasonLink)
+	}
+	m := newFakeFS()
+	m.plainRepo(`C:\r\new`)
+	m.plainRepo(`C:\common`)
+	m.file(`C:\r\new\.git\commondir`, "C:/common/.git\n")
+	m.link(`C:\common\.git\refs`, `\??\C:\x`, false, true)
+	if err := checkNestedGit(m, `C:\r`, `C:\r\new`); err == nil {
+		t.Error("a link in the common folder was accepted")
+	} else {
+		asNotChecked(t, err, reasonLink)
+	}
+}
+
+func TestNestedGitThatIsOnlyIncompleteIsFine(t *testing.T) {
+	f := newFakeFS()
+	f.folder(`C:\r\new\.git`)
+	if err := checkNestedGit(f, `C:\r`, `C:\r\new`); err != nil {
+		t.Error(err)
+	}
+	g := newFakeFS()
+	g.file(`C:\r\new\.git`, "gitdir: nowhere\n")
+	if err := checkNestedGit(g, `C:\r`, `C:\r\new`); err != nil {
+		t.Error(err)
+	}
+	if err := checkNestedGit(newFakeFS(), `C:\r`, `C:\r\nothing`); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestLinkTargetForms(t *testing.T) {
+	cases := []struct {
+		name string
+		link string
+		e    entryInfo
+		out  bool
+		bad  bool
+	}{
+		{"inside", `C:\r\node_modules\p`, entryInfo{Kind: kindLink, Dir: true, Target: `\??\C:\r\node_modules\.pnpm\x`}, false, false},
+		{"the repo itself", `C:\r\p`, entryInfo{Kind: kindLink, Dir: true, Target: `\??\C:\r`}, false, false},
+		{"elsewhere", `C:\r\p`, entryInfo{Kind: kindLink, Dir: true, Target: `\??\C:\elsewhere`}, true, false},
+		{"a sibling with the same start", `C:\r\p`, entryInfo{Kind: kindLink, Dir: true, Target: `\??\C:\rr\x`}, true, false},
+		{"another case", `C:\r\p`, entryInfo{Kind: kindLink, Dir: true, Target: `\??\c:\R\x`}, false, false},
+		{"unc", `C:\r\p`, entryInfo{Kind: kindLink, Dir: true, Target: `\??\UNC\h\s`}, false, true},
+		{"mup", `C:\r\p`, entryInfo{Kind: kindLink, Dir: true, Target: `\Device\Mup\h\s`}, false, true},
+		{"volume", `C:\r\p`, entryInfo{Kind: kindLink, Dir: true, Target: `\??\Volume{1}\x`}, false, true},
+		{"global", `C:\r\p`, entryInfo{Kind: kindLink, Dir: true, Target: `\GLOBAL??\C:\x`}, false, true},
+		{"not read", `C:\r\p`, entryInfo{Kind: kindLink, Dir: true, Target: ``}, false, true},
+		{"relative, out", `C:\r\a\l`, entryInfo{Kind: kindLink, Dir: true, Relative: true, Target: `..\..\x`}, true, false},
+		{"relative, in", `C:\r\a\l`, entryInfo{Kind: kindLink, Dir: true, Relative: true, Target: `..\b`}, false, false},
+		{"relative, not plain", `C:\r\a\l`, entryInfo{Kind: kindLink, Dir: true, Relative: true, Target: `\\h\s`}, false, true},
+		{"relative, above the drive", `C:\r\a\l`, entryInfo{Kind: kindLink, Dir: true, Relative: true, Target: `..\..\..\..\x`}, false, true},
+		{"a file link", `C:\r\f`, entryInfo{Kind: kindLink, Dir: false, Target: `\??\C:\elsewhere\f`}, false, false},
+		{"a file link to a network path", `C:\r\f`, entryInfo{Kind: kindLink, Dir: false, Target: `\??\UNC\h\s`}, false, true},
+		{"a drive target that is not plain", `C:\r\p`, entryInfo{Kind: kindLink, Dir: true, Target: `\??\C:x`}, false, true},
+	}
+	for _, c := range cases {
+		out, err := linkLeadsOut(`C:\r`, c.link, c.e)
+		if c.bad {
+			if err == nil {
+				t.Errorf("%s: no refusal", c.name)
+				continue
+			}
+			asNotChecked(t, err, reasonLink)
+			continue
+		}
+		if err != nil || out != c.out {
+			t.Errorf("%s: out %v err %v, want out %v", c.name, out, err, c.out)
+		}
+	}
+}
+
+func TestWayOutGivesANote(t *testing.T) {
+	f := newFakeFS()
+	f.plainRepo(`C:\r`)
+	f.link(`C:\r\node_modules\pkg`, `\??\C:\elsewhere\pkg`, false, true)
+	f.link(`C:\r\inside`, `\??\C:\r\src`, false, true)
+	f.folder(`C:\r\src`)
+	p, _ := checkBeforeGit(context.Background(), f, `C:\r`)
+	note, err := checkWorkFolder(context.Background(), f, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if note != `node_modules\pkg is a link that leads out of this repo` {
+		t.Errorf("note %q", note)
+	}
+	// a link inside the repo is no way out
+	g := newFakeFS()
+	g.plainRepo(`C:\r`)
+	g.link(`C:\r\inside`, `\??\C:\r\src`, false, true)
+	g.folder(`C:\r\src`)
+	p, _ = checkBeforeGit(context.Background(), g, `C:\r`)
+	if note, err := checkWorkFolder(context.Background(), g, p); err != nil || note != "" {
+		t.Errorf("note %q err %v", note, err)
+	}
+	// a link that cannot be understood refuses the repo, even after a way out was found
+	h := newFakeFS()
+	h.plainRepo(`C:\r`)
+	h.link(`C:\r\a`, `\??\C:\elsewhere`, false, true)
+	h.link(`C:\r\b`, `\??\UNC\h\s`, false, true)
+	p, _ = checkBeforeGit(context.Background(), h, `C:\r`)
+	if _, err := checkWorkFolder(context.Background(), h, p); err == nil {
+		t.Error("a link to a network path was accepted")
+	} else {
+		asNotChecked(t, err, reasonLink)
+	}
+	if h.touchedBelow(`\\h`) {
+		t.Error("the network path was touched")
+	}
+}
+
+func TestWalkLimitTurnsNewFilesOff(t *testing.T) {
+	old := maxWorkEntries
+	maxWorkEntries = 5
+	t.Cleanup(func() { maxWorkEntries = old })
+	f := newFakeFS()
+	f.plainRepo(`C:\r`) // the .git folder is not entered and not counted
+	for i := 0; i < 6; i++ {
+		f.file(fmt.Sprintf(`C:\r\f%d`, i), "x")
+	}
+	p, _ := checkBeforeGit(context.Background(), f, `C:\r`)
+	if note, err := checkWorkFolder(context.Background(), f, p); err != nil || note == "" {
+		// f0..f5 are six entries, and .git is not counted: the limit is 5
+		t.Errorf("six entries: note %q err %v", note, err)
+	} else if !strings.Contains(note, "more than 5 files and folders") {
+		t.Errorf("note %q", note)
+	}
+	f.remove(`C:\r\f5`)
+	if note, err := checkWorkFolder(context.Background(), f, p); err != nil || note != "" {
+		t.Errorf("five entries: note %q err %v", note, err)
+	}
+}
+
+func TestWorkFolderContextEndsTheWalk(t *testing.T) {
+	f := newFakeFS()
+	f.plainRepo(`C:\r`)
+	p, _ := checkBeforeGit(context.Background(), f, `C:\r`)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := checkWorkFolder(ctx, f, p); !errors.Is(err, context.Canceled) {
+		t.Errorf("error %v", err)
 	}
 }
