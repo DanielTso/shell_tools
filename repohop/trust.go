@@ -1,0 +1,563 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+)
+
+// This file holds the trust rules of "Repo trust, version 2" (repohop/DESIGN.md)
+// as plain Go over a small file-system interface, so that tests can use fakes
+// and can say that nothing at some place was opened.
+
+type entryKind int
+
+const (
+	kindMissing entryKind = iota
+	kindFile
+	kindFolder
+	kindLink
+)
+
+type entryInfo struct {
+	Kind     entryKind
+	Dir      bool // for a link: it is a link to a folder
+	Size     int64
+	ModTime  time.Time
+	Target   string // a link's stored target; "" when it could not be read
+	Relative bool
+}
+
+type dirEntry struct {
+	Name string
+	Kind entryKind // never kindMissing
+	Dir  bool
+}
+
+// linkOnWayError says a part of a path, before its last part, is a link.
+type linkOnWayError struct{ Path string }
+
+func (e linkOnWayError) Error() string { return e.Path + " is a link" }
+
+var (
+	errAbsent  = errors.New("not there")
+	errTooLong = errors.New("too long to check")
+	errNotFile = errors.New("not a regular file")
+)
+
+// repoFS is how the rules reach the disk. Paths are absolute. Nothing follows a link.
+type repoFS interface {
+	// Look says what is at path. Something missing, the last part or one before
+	// it, is kindMissing with no error. A link as the last part is kindLink. A
+	// link before the last part is a linkOnWayError. Any other error means it
+	// could not be checked.
+	Look(path string) (entryInfo, error)
+	// Read gives a regular file's content. errAbsent, errTooLong, errNotFile, a
+	// linkOnWayError (also when the file itself is a link), or another error.
+	Read(path string, max int64) ([]byte, error)
+	// Walk lists dir and everything below it, names only, with paths relative
+	// to dir. It enters a folder only when visit returns true, never a link.
+	// A folder that is not there gives errAbsent.
+	Walk(ctx context.Context, dir string, visit func(rel string, e dirEntry) bool) error
+	// Hold opens a regular file so that nobody can write, replace or rename it
+	// until it is closed.
+	Hold(path string) (io.Closer, error)
+	// TruePath gives the path Windows knows a folder by: long names, true case,
+	// links in the trusted part resolved.
+	TruePath(path string) (string, error)
+}
+
+// gitPlace is where a repo's git data is, and what was read to find out.
+type gitPlace struct {
+	Repo   string            // the row's folder
+	GitDir string            // rule 2
+	Common string            // rule 3; the same as GitDir for an ordinary repo
+	Legacy []string          // rule 24: files under remotes\ and branches\
+	files  map[string]string // rule 8: path -> SHA-256 in hex, or "absent"
+	index  indexStamp        // rule 19
+}
+
+type indexStamp struct {
+	Taken   bool // stampIndex was called; changed compares the index only then
+	Present bool
+	Size    int64
+	ModTime time.Time
+}
+
+const (
+	smallFileLimit  = 64 << 10 // a .git file, commondir, alternates
+	configFileLimit = 4 << 20
+)
+
+const (
+	linkSentence      = "%s is a link, and repohop does not follow links inside a repo"
+	notUsableSentence = "%s is not a usable git folder"
+)
+
+func refuse(r reason, format string, args ...any) notCheckedError {
+	return notCheckedError{Reason: r, Text: fmt.Sprintf(format, args...)}
+}
+
+// refuseFor turns an error from repoFS into a refusal: a link on the way gives
+// reason link, and anything else reason gitFolder, because a file that cannot be
+// looked at cannot be trusted. Only "not there" is ever taken for absent, and
+// callers decide that before they get here.
+func refuseFor(err error, path string) notCheckedError {
+	var onWay linkOnWayError
+	if errors.As(err, &onWay) {
+		return refuse(reasonLink, linkSentence, cutText(onWay.Path))
+	}
+	var nc notCheckedError
+	if errors.As(err, &nc) {
+		return nc
+	}
+	return refuse(reasonGitFolder, "%s could not be checked: %v", cutText(path), err)
+}
+
+// showPath is path relative to repo when it is inside it, else as it is.
+func showPath(repo, path string) string {
+	if repo != "" && len(path) > len(repo) && strings.EqualFold(path[:len(repo)], repo) && path[len(repo)] == '\\' {
+		return path[len(repo)+1:]
+	}
+	return path
+}
+
+// fingerprint is the SHA-256 of what was read, in hex.
+func fingerprint(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+const absent = "absent"
+
+// read reads a file for the rules and keeps its fingerprint (rule 8). A file that
+// is not there is kept as "absent", and errAbsent comes back.
+func (p *gitPlace) read(fs repoFS, path string, max int64) ([]byte, error) {
+	data, err := fs.Read(path, max)
+	switch {
+	case err == nil:
+		p.files[path] = fingerprint(data)
+	case errors.Is(err, errAbsent):
+		p.files[path] = absent
+	}
+	return data, err
+}
+
+// needKind looks at path and wants it to be of one kind. A link is reason link,
+// any other kind is reason gitFolder.
+func needKind(fs repoFS, repo, path string, want entryKind) error {
+	info, err := fs.Look(path)
+	if err != nil {
+		return refuseFor(err, path)
+	}
+	switch info.Kind {
+	case want:
+		return nil
+	case kindLink:
+		return refuse(reasonLink, linkSentence, cutText(showPath(repo, path)))
+	}
+	return refuse(reasonGitFolder, notUsableSentence, cutText(showPath(repo, path)))
+}
+
+// pathFromFile makes the text a repo's file holds into a path, as in rule P. The
+// refusal names the file.
+func pathFromFile(repo, file, base, text string) (string, error) {
+	path, err := plainPath(base, text)
+	if err != nil {
+		return "", refuse(reasonPath, "%s names a path that is not a plain local path: %s", cutText(showPath(repo, file)), cutText(text))
+	}
+	return path, nil
+}
+
+func trimLineEnds(s string) string { return strings.TrimRight(s, "\r\n") }
+
+// findGitFolders is rules 1 to 3: where the git folder and the common folder
+// are, found by reading only what git reads to find out, through no-link opens.
+func findGitFolders(fs repoFS, repo string) (*gitPlace, error) {
+	p := &gitPlace{Repo: repo, files: map[string]string{}}
+	dotGit := repo + `\.git`
+	info, err := fs.Look(dotGit)
+	if err != nil {
+		return nil, refuseFor(err, dotGit)
+	}
+	switch info.Kind {
+	case kindFolder:
+		p.GitDir = dotGit
+	case kindFile:
+		data, err := p.read(fs, dotGit, smallFileLimit)
+		if err != nil {
+			return nil, refuseFor(err, dotGit)
+		}
+		const start = "gitdir: "
+		text, ok := strings.CutPrefix(trimLineEnds(string(data)), start)
+		if !ok || text == "" {
+			return nil, refuse(reasonGitFolder, notUsableSentence, cutText(showPath(repo, dotGit)))
+		}
+		if p.GitDir, err = pathFromFile(repo, dotGit, repo, text); err != nil {
+			return nil, err
+		}
+	case kindLink:
+		return nil, refuse(reasonLink, linkSentence, cutText(showPath(repo, dotGit)))
+	default:
+		return nil, refuse(reasonGitFolder, notUsableSentence, cutText(showPath(repo, dotGit)))
+	}
+	if err := needKind(fs, repo, p.GitDir, kindFolder); err != nil {
+		return nil, err
+	}
+	if err := needKind(fs, repo, p.GitDir+`\HEAD`, kindFile); err != nil {
+		return nil, err
+	}
+	p.Common = p.GitDir
+	commondir := p.GitDir + `\commondir`
+	info, err = fs.Look(commondir)
+	if err != nil {
+		return nil, refuseFor(err, commondir)
+	}
+	switch info.Kind {
+	case kindMissing:
+		p.files[commondir] = absent
+	case kindFile:
+		data, err := p.read(fs, commondir, smallFileLimit)
+		if err != nil {
+			return nil, refuseFor(err, commondir)
+		}
+		text := trimLineEnds(string(data))
+		if text == "" {
+			return nil, refuse(reasonGitFolder, notUsableSentence, cutText(showPath(repo, commondir)))
+		}
+		if p.Common, err = pathFromFile(repo, commondir, p.GitDir, text); err != nil {
+			return nil, err
+		}
+	case kindLink:
+		return nil, refuse(reasonLink, linkSentence, cutText(showPath(repo, commondir)))
+	default:
+		return nil, refuse(reasonGitFolder, notUsableSentence, cutText(showPath(repo, commondir)))
+	}
+	for _, path := range []string{p.Common, p.Common + `\objects`, p.Common + `\refs`} {
+		if err := needKind(fs, repo, path, kindFolder); err != nil {
+			return nil, err
+		}
+	}
+	return p, nil
+}
+
+// checkRootFiles is rule 7: files git reads from the work folder's top that must
+// not be links.
+func checkRootFiles(fs repoFS, repo string) error {
+	for _, name := range []string{".gitmodules", ".gitattributes", ".gitignore"} {
+		info, err := fs.Look(repo + `\` + name)
+		if err != nil {
+			return refuseFor(err, repo+`\`+name)
+		}
+		if info.Kind == kindLink {
+			return refuse(reasonLink, linkSentence, name)
+		}
+	}
+	return nil
+}
+
+// checkSettingsFiles is rule 6: config must exist and, with config.worktree when
+// it is there, may not hold the bytes of an include. Git follows an include as
+// soon as it starts, so this is the only moment that works.
+func checkSettingsFiles(fs repoFS, p *gitPlace) error {
+	for _, c := range []struct {
+		path    string
+		needed  bool
+		display string
+	}{
+		{p.Common + `\config`, true, "config"},
+		{p.GitDir + `\config.worktree`, false, "config.worktree"},
+	} {
+		data, err := p.read(fs, c.path, configFileLimit)
+		switch {
+		case errors.Is(err, errAbsent) && !c.needed:
+			continue
+		case errors.Is(err, errAbsent):
+			return refuse(reasonGitFolder, notUsableSentence, cutText(showPath(p.Repo, c.path)))
+		case err != nil:
+			return refuseFor(err, c.path)
+		}
+		if hasIncludeBytes(data) {
+			return refuse(reasonInclude, "%s includes other settings files", cutText(showPath(p.Repo, c.path)))
+		}
+	}
+	return nil
+}
+
+// hasIncludeBytes reports whether data holds "[include", compared without case.
+// Every spelling of an include section that git accepts has these bytes in it,
+// which is what TestIncludeSpellingsGitAccepts keeps true.
+func hasIncludeBytes(data []byte) bool {
+	const word = "include"
+	for i := 0; i+1+len(word) <= len(data); i++ {
+		if data[i] != '[' {
+			continue
+		}
+		j := 0
+		for j < len(word) && data[i+1+j]|0x20 == word[j] {
+			j++
+		}
+		if j == len(word) {
+			return true
+		}
+	}
+	return false
+}
+
+// ---- the git folders and alternates (rules 4 and 5) ----
+
+// maxGitEntries is how many entries the git folders and the alternates may hold
+// together. It is a variable so that tests can lower it.
+var maxGitEntries = 500000
+
+// isInside reports whether path is root or below it, by whole parts, without case.
+func isInside(path, root string) bool {
+	root = strings.TrimRight(root, `\`)
+	return strings.EqualFold(path, root) ||
+		len(path) > len(root) && strings.EqualFold(path[:len(root)], root) && path[len(root)] == '\\'
+}
+
+// withCommas writes n as 500,000.
+func withCommas(n int) string {
+	s := fmt.Sprint(n)
+	for i := len(s) - 3; i > 0; i -= 3 {
+		s = s[:i] + "," + s[i:]
+	}
+	return s
+}
+
+func tooBigGit() notCheckedError {
+	return refuse(reasonTooBig, "the git folder has more than %s entries, which is too many to check", withCommas(maxGitEntries))
+}
+
+// oldRemoteFolders are the git folders in which git still reads files that name a
+// remote. The settings check never sees them.
+var oldRemoteFolders = []string{"remotes", "branches"}
+
+func (p *gitPlace) noteLegacy(dir, rel string) {
+	abs := dir + `\` + rel
+	for _, base := range []string{p.Common, p.GitDir} {
+		for _, folder := range oldRemoteFolders {
+			if isInside(abs, base+`\`+folder) {
+				name := strings.ReplaceAll(abs[len(base)+1:], `\`, "/") + " (an old way to name a remote)"
+				for _, have := range p.Legacy {
+					if strings.EqualFold(have, name) {
+						return
+					}
+				}
+				p.Legacy = append(p.Legacy, name)
+				return
+			}
+		}
+	}
+}
+
+// walkFolder walks one folder by names, entering no link. Every entry counts
+// against left. With legacy set, files in remotes and branches are noted.
+func walkFolder(ctx context.Context, fs repoFS, p *gitPlace, dir string, left *int, legacy bool) error {
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var problem error
+	stop := func(err error) bool {
+		if problem == nil {
+			problem = err
+			cancel()
+		}
+		return false
+	}
+	err := fs.Walk(wctx, dir, func(rel string, e dirEntry) bool {
+		if problem != nil {
+			return false
+		}
+		if *left--; *left < 0 {
+			return stop(tooBigGit())
+		}
+		if e.Kind == kindLink {
+			return stop(refuse(reasonLink, linkSentence, cutText(showPath(p.Repo, dir+`\`+rel))))
+		}
+		if legacy && e.Kind == kindFile {
+			p.noteLegacy(dir, rel)
+		}
+		return e.Kind == kindFolder
+	})
+	switch {
+	case problem != nil:
+		return problem
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case err != nil:
+		return refuseFor(err, dir)
+	}
+	return nil
+}
+
+// walkGitFolders is rules 4 and 5: the common folder, the git folder when it is
+// not inside it, and the chain of alternates are walked by names, and nothing in
+// them may be a link. All of them share one budget.
+func walkGitFolders(ctx context.Context, fs repoFS, p *gitPlace) error {
+	left := maxGitEntries
+	dirs := []string{p.Common}
+	if !isInside(p.GitDir, p.Common) {
+		dirs = append(dirs, p.GitDir)
+	}
+	for _, dir := range dirs {
+		if err := walkFolder(ctx, fs, p, dir, &left, true); err != nil {
+			return err
+		}
+	}
+	objects := p.Common + `\objects`
+	return walkAlternates(ctx, fs, p, objects, 0, map[string]bool{strings.ToLower(objects): true}, &left)
+}
+
+// alternatesDepth is the last level of alternates that is read. Git follows
+// entries read at depth 0 to 5; one more is read here, to be safe.
+const alternatesDepth = 6
+
+// walkAlternates reads objects\info\alternates, and walks every folder it names
+// the way rule 4 does, then reads that folder's own alternates, six levels deep.
+// A line is a path as the file holds it: nothing is trimmed and a quoted line is
+// refused, so that there is no quoting to get wrong. A folder that is not there
+// is skipped, as git does.
+func walkAlternates(ctx context.Context, fs repoFS, p *gitPlace, objects string, depth int, seen map[string]bool, left *int) error {
+	if depth > alternatesDepth {
+		return nil
+	}
+	file := objects + `\info\alternates`
+	data, err := p.read(fs, file, smallFileLimit)
+	switch {
+	case errors.Is(err, errAbsent):
+		return nil
+	case err != nil:
+		return refuseFor(err, file)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, `"`) {
+			return refuse(reasonPath, "%s names a path that is not a plain local path: %s", cutText(showPath(p.Repo, file)), cutText(line))
+		}
+		dir, err := pathFromFile(p.Repo, file, objects, line)
+		if err != nil {
+			return err
+		}
+		key := strings.ToLower(dir)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		info, err := fs.Look(dir)
+		if err != nil {
+			return refuseFor(err, dir)
+		}
+		switch info.Kind {
+		case kindLink:
+			return refuse(reasonLink, linkSentence, cutText(showPath(p.Repo, dir)))
+		case kindFolder:
+		default:
+			continue // not there, or not a folder: git skips it
+		}
+		if err := walkFolder(ctx, fs, p, dir, left, false); err != nil {
+			return err
+		}
+		if err := walkAlternates(ctx, fs, p, dir, depth+1, seen, left); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkGitData is rules 1 to 6 for one git folder, in the order 1, 2, 3, 6, 4, 5:
+// the settings files are looked at before the long walk, because an include is
+// followed the moment git starts.
+func checkGitData(ctx context.Context, fs repoFS, folder string) (*gitPlace, error) {
+	p, err := findGitFolders(fs, folder)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkSettingsFiles(fs, p); err != nil {
+		return nil, err
+	}
+	if err := walkGitFolders(ctx, fs, p); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// checkBeforeGit is everything that must hold before any git command runs in a
+// repo: rules 1 to 6, then rule 7.
+func checkBeforeGit(ctx context.Context, fs repoFS, repo string) (*gitPlace, error) {
+	p, err := checkGitData(ctx, fs, repo)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkRootFiles(fs, repo); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// stampIndex keeps whether the index is there, its size and its date, so that
+// changed can tell that it moved while git was reading it.
+func (p *gitPlace) stampIndex(fs repoFS) error {
+	st, err := indexNow(fs, p)
+	if err != nil {
+		return err
+	}
+	p.index = st
+	return nil
+}
+
+func indexNow(fs repoFS, p *gitPlace) (indexStamp, error) {
+	path := p.GitDir + `\index`
+	info, err := fs.Look(path)
+	if err != nil {
+		return indexStamp{}, refuseFor(err, path)
+	}
+	switch info.Kind {
+	case kindMissing:
+		return indexStamp{Taken: true}, nil
+	case kindFile:
+		return indexStamp{Taken: true, Present: true, Size: info.Size, ModTime: info.ModTime}, nil
+	case kindLink:
+		return indexStamp{}, refuse(reasonLink, linkSentence, cutText(showPath(p.Repo, path)))
+	}
+	return indexStamp{}, refuse(reasonGitFolder, notUsableSentence, cutText(showPath(p.Repo, path)))
+}
+
+// changed is rule 19: it reads every file of rule 8 again and, when the index was
+// stamped, looks at the index again. Any difference is true.
+func (p *gitPlace) changed(fs repoFS) (bool, error) {
+	for path, was := range p.files {
+		data, err := fs.Read(path, configFileLimit)
+		now := ""
+		switch {
+		case err == nil:
+			now = fingerprint(data)
+		case errors.Is(err, errAbsent):
+			now = absent
+		case errors.Is(err, errTooLong):
+			return true, nil
+		default:
+			return false, refuseFor(err, path)
+		}
+		if now != was {
+			return true, nil
+		}
+	}
+	if p.index.Taken {
+		now, err := indexNow(fs, p)
+		if err != nil {
+			return false, err
+		}
+		if now.Present != p.index.Present || now.Size != p.index.Size || !now.ModTime.Equal(p.index.ModTime) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
