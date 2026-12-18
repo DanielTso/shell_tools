@@ -1139,8 +1139,8 @@ func TestSearchEndsWhenFilesKeepChanging(t *testing.T) {
 }
 
 // The target of a volume that is mounted in a folder: everything is looked at
-// through the link-free form, Restart Manager gets the form the user typed, and
-// what is reported is in the form the user typed.
+// through the link-free form, Restart Manager gets that form too, and what is
+// reported is in the form the user typed.
 func TestScanAndRecheckOnAMountedVolumeLookThroughTheLinkFreeForm(t *testing.T) {
 	const walk, shown = `\\?\Volume{1234}\sub`, `C:\mnt\x\sub`
 	tgt := Target{Path: shown, Folder: true, Walk: walk, Looked: walk}
@@ -1148,7 +1148,7 @@ func TestScanAndRecheckOnAMountedVolumeLookThroughTheLinkFreeForm(t *testing.T) 
 	f := newFake(ps)
 	f.addFile(walk + `\d\a.txt`)
 	f.addFile(walk + `\b.txt`)
-	f.holdFile(shown+`\d\a.txt`, holder(10, "node.exe", started))
+	f.holdFile(walk+`\d\a.txt`, holder(10, "node.exe", started))
 	evs := runScan(t, ctxBG, f, tgt)
 	found := allFound(evs)
 	if last := evs[len(evs)-1]; last.Err != nil || last.Checked != 2 || len(found) != 1 || found[0].Path != shown+`\d\a.txt` {
@@ -1156,8 +1156,8 @@ func TestScanAndRecheckOnAMountedVolumeLookThroughTheLinkFreeForm(t *testing.T) 
 	}
 	for _, c := range f.calls {
 		for _, x := range c {
-			if !strings.HasPrefix(x, shown) {
-				t.Errorf("Restart Manager was asked about %q", x)
+			if !strings.HasPrefix(x, walk) {
+				t.Errorf("Restart Manager was asked about %q, not the form that was looked at", x)
 			}
 		}
 	}
@@ -1184,7 +1184,7 @@ func TestScanAndRecheckOnAMountedVolumeLookThroughTheLinkFreeForm(t *testing.T) 
 	if len(f.stateCalls) != 1 || f.stateCalls[0][0] != walk+`\d\a.txt` {
 		t.Errorf("looks %q", f.stateCalls)
 	}
-	if len(f.calls) != 1 || f.calls[0][0] != shown+`\d\a.txt` {
+	if len(f.calls) != 1 || f.calls[0][0] != walk+`\d\a.txt` {
 		t.Errorf("questions %q", f.calls)
 	}
 }

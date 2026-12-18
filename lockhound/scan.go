@@ -419,7 +419,6 @@ func Scan(ctx context.Context, src Source, t Target, env Env, emit func(Event)) 
 		}
 	}
 
-	src = forTarget(src, t)
 	searchRoot := rootOf(t)
 	var files []string
 	var c Counts
@@ -516,7 +515,6 @@ type answer struct {
 // what it has.
 func DoRecheck(ctx context.Context, src Source, t Target, env Env, known []Finding) (Recheck, error) {
 	r := Recheck{Old: append([]Finding(nil), known...)}
-	src = forTarget(src, t)
 	if !src.Exists(t.looked()) {
 		r.Gone = true
 		return r, nil

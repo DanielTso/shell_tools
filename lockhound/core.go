@@ -34,8 +34,9 @@ type Target struct {
 	// is empty when that is the same as Path. It differs when Windows gives the
 	// true path of a folder through a mount point: a volume mounted in a folder.
 	// That path has a link in it, so everything is looked at through Walk, which
-	// can be \\?\Volume{...}\..., and Path is for showing, comparing and asking
-	// Restart Manager. Looked is in the form of Walk.
+	// can be \\?\Volume{...}\..., and Path is for showing and comparing. Restart
+	// Manager is asked in the form of Walk too, which it accepts. Looked is in the
+	// form of Walk.
 	Walk string
 }
 
@@ -67,30 +68,6 @@ func swapRoot(from, to, p string) string {
 		return to
 	}
 	return joinPath(to, rel)
-}
-
-// shownSource is a Source that gives Restart Manager the form of a path that the
-// user typed, while everything else is looked at in the link-free form.
-type shownSource struct {
-	Source
-	t Target
-}
-
-func (s shownSource) Holders(files []string) ([]locks.Holder, error) {
-	shown := make([]string, len(files))
-	for i, f := range files {
-		shown[i] = s.t.show(f)
-	}
-	return s.Source.Holders(shown)
-}
-
-// forTarget is src, made to ask Restart Manager in the form of t.Path when t has
-// a second form to look through.
-func forTarget(src Source, t Target) Source {
-	if t.Walk == "" {
-		return src
-	}
-	return shownSource{Source: src, t: t}
 }
 
 // looked is Looked, or Path when it is not set.
