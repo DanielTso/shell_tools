@@ -184,10 +184,12 @@ Not tested: symbolic links, and how often a swap can be timed in practice.
    `internal/nolink` package. The handle says whether it is still a plain folder. Its entries are listed
    through that handle. A folder that turned into a link is skipped like any link.
 5. **Check again just before asking (F23).** Before each Restart Manager question, and in every recheck,
-   each file is opened again the same way. The parent folders of a batch are opened once. A path that now
-   holds a link, or is one, is left out and counted with the files that could not be read, with the reason
-   `a folder in the path became a link`. The online-only test uses the same handle, not a second lookup by
-   name. A known holder on such a path is dropped, not kept as "still held".
+   the parent folders of a batch are opened again the same way, once each. Each file is then looked up in
+   its folder's own listing, through that folder's handle. The file itself is not opened, because opening
+   an online-only file could download it. A path that now holds a link, or is one, is left out and counted
+   with the files that could not be read, with the reason `a folder in the path became a link`. The
+   online-only test uses the same lookup, not a second one by name. A known holder on such a path is
+   dropped, not kept as "still held".
 6. **Working folders by handle (F29).** A process's working folder is walked the same way from the drive.
    At a link, the target is read from the handle that is already open, and the existing rules decide: a
    network target is never opened, an unknown kind gives "cannot be told". The true path is asked from the
