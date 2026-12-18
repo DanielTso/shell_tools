@@ -392,3 +392,138 @@ func TestLiveEveryCallEndsItsSession(t *testing.T) {
 		}
 	}
 }
+
+// ---- exact names (version 2, rule 1) ----
+
+func TestFitAlwaysAddsThePrefix(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{`C:\a\b.txt`, `\\?\C:\a\b.txt`},
+		{`c:\a\b.txt.`, `\\?\c:\a\b.txt.`},
+		{`\\?\C:\a`, `\\?\C:\a`},
+		{`\\?\Volume{1234}\a`, `\\?\Volume{1234}\a`},
+		{`rel\x`, `rel\x`},
+		{`\\server\share\x`, `\\server\share\x`},
+	} {
+		got, err := fit(c.in)
+		if err != nil || got != c.want {
+			t.Errorf("fit(%q) = %q, %v; want %q", c.in, got, err, c.want)
+		}
+	}
+	// A drive path of 256 units is 260 with the prefix, which is too long: it comes
+	// back as its short name, or is refused. It is never handed on without the
+	// prefix. This one does not exist, so it has no short name.
+	long := `C:\` + strings.Repeat("a", 251) + `\x`
+	if n := utf16Len(long); n != 256 {
+		t.Fatalf("setup: %d units", n)
+	}
+	if got, err := fit(long); !errors.Is(err, ErrPathTooLong) {
+		t.Errorf("a long path that has no short name gave %q, %v", got, err)
+	}
+	// One that has a short name comes back as it, with the prefix.
+	dir := t.TempDir()
+	for len(`\\?\`+dir) < 262 {
+		dir = filepath.Join(dir, strings.Repeat("d", 40))
+	}
+	if err := os.MkdirAll(`\\?\`+dir, 0o700); err != nil {
+		t.Skipf("cannot create a long path: %v", err)
+	}
+	if got, err := fit(dir); err != nil {
+		t.Skipf("this volume has no short names: %v", err)
+	} else if !strings.HasPrefix(got, `\\?\`) || utf16Len(got) >= maxPathUnits || strings.EqualFold(got, `\\?\`+dir) {
+		t.Errorf("a long path came back as %q", got)
+	}
+}
+
+// writeExact makes a file with a \\?\ path, which Windows takes as written.
+func writeExact(t *testing.T, path string) {
+	t.Helper()
+	if err := os.WriteFile(`\\?\`+path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(`\\?\` + path) })
+}
+
+func mkdirExact(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Mkdir(`\\?\`+path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(`\\?\` + path) })
+}
+
+// A name that ends in a dot is a different file from the one without the dot.
+// Asked the ordinary way, Windows answers for the other one.
+func TestLiveHolderOfANameEndingInADot(t *testing.T) {
+	dir := t.TempDir()
+	plain, dotted := filepath.Join(dir, "rep.txt"), filepath.Join(dir, "rep.txt.")
+	writeExact(t, plain)
+	writeExact(t, dotted)
+
+	for _, c := range []struct{ held, other string }{{dotted, plain}, {plain, dotted}} {
+		h := startHolder(t, `\\?\`+c.held)
+		got, err := Holders([]string{c.held})
+		if err != nil || len(got) != 1 || got[0].PID != h.pid {
+			t.Errorf("holders of %q: %v, %v; want only %d", c.held, pidsOf(got), err, h.pid)
+		}
+		got, err = Holders([]string{c.other})
+		if err != nil || len(got) != 0 {
+			t.Errorf("holders of %q: %v, %v; want nobody", c.other, pidsOf(got), err)
+		}
+		h.release(t)
+	}
+}
+
+func TestLiveHolderInAFolderEndingInADot(t *testing.T) {
+	dir := t.TempDir()
+	mkdirExact(t, filepath.Join(dir, "sub"))
+	mkdirExact(t, filepath.Join(dir, "sub."))
+	plain, dotted := filepath.Join(dir, "sub", "g.txt"), filepath.Join(dir, "sub.", "g.txt")
+	writeExact(t, plain)
+	writeExact(t, dotted)
+
+	for _, c := range []struct{ held, other string }{{dotted, plain}, {plain, dotted}} {
+		h := startHolder(t, `\\?\`+c.held)
+		got, err := Holders([]string{c.held})
+		if err != nil || len(got) != 1 || got[0].PID != h.pid {
+			t.Errorf("holders of %q: %v, %v; want only %d", c.held, pidsOf(got), err, h.pid)
+		}
+		got, err = Holders([]string{c.other})
+		if err != nil || len(got) != 0 {
+			t.Errorf("holders of %q: %v, %v; want nobody", c.other, pidsOf(got), err)
+		}
+		h.release(t)
+	}
+}
+
+// The limit is on the whole text handed to Restart Manager, \\?\ included.
+func TestLiveLongestPathThatWorks(t *testing.T) {
+	base := t.TempDir()
+	pathOf := func(units int) string { // a file whose \\?\ path has exactly this many units
+		prefix := `\\?\` + base + `\`
+		const tail = `\f.txt`
+		pad := units - utf16Len(prefix) - len(tail)
+		if pad < 1 || pad > 255 {
+			t.Fatalf("cannot pad a path to %d units (pad %d)", units, pad)
+		}
+		return prefix + strings.Repeat("p", pad) + tail
+	}
+	for _, units := range []int{maxPathUnits - 1, maxPathUnits} {
+		file := pathOf(units)
+		dir := filepath.Dir(file)
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Remove(dir) })
+		if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Remove(file) })
+		if n := utf16Len(file); n != units {
+			t.Fatalf("setup: %d units, want %d", n, units)
+		}
+		_, err := ask([]string{file})
+		if (units < maxPathUnits) != (err == nil) {
+			t.Errorf("a path of %d units (the limit is %d): %v", units, maxPathUnits, err)
+		}
+	}
+}

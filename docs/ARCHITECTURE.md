@@ -145,6 +145,7 @@ alone. Below 60 columns, less important columns drop out before text is cut.
   "access denied" for folders, so folder handling belongs to `lockhound`.
 - One folder, denied file or path of 260 characters makes the whole call fail without results.
 - A lookup opens the file. Never pass in an online-only OneDrive file, because that could download it.
+- Paths are passed with `\\?\` in front, so names are taken as written.
 
 **`nolink`**
 - Opens a path one part at a time, each part relative to the handle of the one before, and never

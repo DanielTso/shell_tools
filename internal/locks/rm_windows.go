@@ -37,14 +37,28 @@ func Holders(files []string) ([]Holder, error) {
 	if len(files) == 0 {
 		return nil, nil
 	}
-	ptrs := make([]*uint16, len(files))
+	fitted := make([]string, len(files))
 	for i, f := range files {
-		short, err := fit(f)
+		p, err := fit(f)
 		if err != nil {
 			return nil, err
 		}
-		if ptrs[i], err = windows.UTF16PtrFromString(short); err != nil {
-			return nil, fmt.Errorf("path %q cannot be used: %w", f, err)
+		fitted[i] = p
+	}
+	return ask(fitted)
+}
+
+// ask is the Restart Manager lookup for paths that are already in the form it
+// accepts. See fit.
+func ask(paths []string) ([]Holder, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	ptrs := make([]*uint16, len(paths))
+	for i, p := range paths {
+		var err error
+		if ptrs[i], err = windows.UTF16PtrFromString(p); err != nil {
+			return nil, fmt.Errorf("path %q cannot be used: %w", p, err)
 		}
 	}
 
@@ -88,32 +102,47 @@ func Holders(files []string) ([]Holder, error) {
 	return nil, fmt.Errorf("RmGetList: %w", windows.ERROR_MORE_DATA)
 }
 
-// fit returns path in a form Restart Manager accepts. A path of 260 or more
-// characters is swapped for its short (8.3) name; if that is still too long, or
-// there is none, the answer is ErrPathTooLong.
+// extendedPrefix makes Windows take a name as it is written: without it
+// "report.txt." is "report.txt", and a name that ends in a space loses it too.
+const extendedPrefix = `\\?\`
+
+// fit returns path in the form Restart Manager is asked with. A path that starts
+// with \\?\ is taken as it is. A drive path (X:\...) gets \\?\ in front, so that
+// every name is taken as written. Any other path is passed unchanged. If the
+// result has maxPathUnits units or more, the short (8.3) name of the path is used
+// instead, with the same prefix; if that is still too long, or there is none, the
+// answer is ErrPathTooLong.
 func fit(path string) (string, error) {
-	units, err := windows.UTF16FromString(path)
+	p := path
+	if !strings.HasPrefix(p, extendedPrefix) && isDrivePath(p) {
+		p = extendedPrefix + p
+	}
+	units, err := windows.UTF16FromString(p)
 	if err != nil {
 		return "", fmt.Errorf("path %q cannot be used: %w", path, err)
 	}
 	if len(units)-1 < maxPathUnits {
-		return path, nil
+		return p, nil
 	}
-	short, err := shortName(path)
+	if !strings.HasPrefix(p, extendedPrefix) {
+		return "", fmt.Errorf("%w: %s", ErrPathTooLong, path) // not a path that has a short name to ask for
+	}
+	short, err := shortName(p)
 	if err != nil || utf16Len(short) >= maxPathUnits {
 		return "", fmt.Errorf("%w: %s", ErrPathTooLong, path)
 	}
 	return short, nil
 }
 
-// shortName asks for the 8.3 form of path. The question is asked with \\?\ in
-// front, which lets Windows answer for a long path, and the prefix is removed again.
+// isDrivePath says whether p starts with a drive letter, a colon and a backslash.
+func isDrivePath(p string) bool {
+	return len(p) >= 3 && p[1] == ':' && p[2] == '\\' && (p[0]|0x20 >= 'a' && p[0]|0x20 <= 'z')
+}
+
+// shortName asks for the 8.3 form of path, which must start with \\?\. The
+// answer has the prefix too.
 func shortName(path string) (string, error) {
-	asked := path
-	if !strings.HasPrefix(asked, `\\?\`) {
-		asked = `\\?\` + asked
-	}
-	in, err := windows.UTF16PtrFromString(asked)
+	in, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return "", err
 	}
@@ -124,7 +153,11 @@ func shortName(path string) (string, error) {
 			return "", err
 		}
 		if int(n) < len(buf) {
-			return strings.TrimPrefix(windows.UTF16ToString(buf[:n]), `\\?\`), nil
+			short := windows.UTF16ToString(buf[:n])
+			if !strings.HasPrefix(short, extendedPrefix) {
+				short = extendedPrefix + short
+			}
+			return short, nil
 		}
 		buf = make([]uint16, n+1)
 	}
